@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import PLUGIN_NAME, PLUGIN_VERSION
-from . import cluster_link, writer, pseudos
+from . import cluster_link, kpath, writer, pseudos, workflow
 from .cell_model import molecule_charge_and_multiplicity
 from .structure_panel import accept_drop_as_copy, SOURCE_MOLECULE, StructurePanel, dropped_cif_path
 
@@ -39,6 +39,7 @@ from .structure_panel import accept_drop_as_copy, SOURCE_MOLECULE, StructurePane
 class QeInputDialog(QDialog):
     _saved_path: Optional[str] = None  # the last file written
     _saved_content: Optional[str] = None  # what was written there
+    _saved_extra_paths: tuple = ()  # the workflow's inputs (and UPFs), after the script
 
     def __init__(
         self,
@@ -80,6 +81,7 @@ class QeInputDialog(QDialog):
         self.tabs.addTab(self._build_system_tab(), "System")
         self.tabs.addTab(self._build_kpoints_tab(), "K-points")
         self.tabs.addTab(self._build_advanced_tab(), "Advanced")
+        self.tabs.addTab(self._build_workflow_tab(), "Workflow")
 
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
@@ -364,6 +366,106 @@ class QeInputDialog(QDialog):
         self.extra_edit = self.extra_edits["SYSTEM"]
         return tab
 
+    def _build_workflow_tab(self) -> QWidget:
+        tab = QWidget()
+        outer = QVBoxLayout(tab)
+        note = QLabel(
+            "Chain the runs that build on an scf into one job: every input plus a bash "
+            "script that runs them in order in one directory and stops at the first "
+            "failure. Leave everything unticked for a single pw.x input."
+        )
+        note.setWordWrap(True)
+        outer.addWidget(note)
+
+        steps = QGroupBox("Steps")
+        form = QFormLayout(steps)
+        self.wf_optimize_combo = QComboBox()
+        self.wf_optimize_combo.addItems(workflow.OPTIMIZE_CHOICES)
+        self.wf_optimize_combo.setToolTip(
+            "Optimise first. The script copies the final structure from its output "
+            "into every later pw.x input."
+        )
+        form.addRow("Optimise first:", self.wf_optimize_combo)
+        self.wf_phonon_gamma_check = QCheckBox("Phonons at \u0393 (ph.x, dynmat.x): modes, IR")
+        self.wf_phonon_disp_check = QCheckBox(
+            "Phonon dispersion (ph.x on a q grid, q2r.x, matdyn.x) and phonon DOS"
+        )
+        self.wf_bands_check = QCheckBox("Band structure (pw.x bands, bands.x)")
+        self.wf_dos_check = QCheckBox("DOS (pw.x nscf, dos.x)")
+        self.wf_pdos_check = QCheckBox("Projected DOS (pw.x nscf, projwfc.x)")
+        for check in (
+            self.wf_phonon_gamma_check,
+            self.wf_phonon_disp_check,
+            self.wf_bands_check,
+            self.wf_dos_check,
+            self.wf_pdos_check,
+        ):
+            form.addRow("", check)
+        outer.addWidget(steps)
+
+        opts = QGroupBox("Options")
+        opt_form = QFormLayout(opts)
+        self.wf_path_label = QLabel()
+        self.wf_path_label.setWordWrap(True)
+        opt_form.addRow("k / q path:", self.wf_path_label)
+        self.wf_points_spin = QSpinBox()
+        self.wf_points_spin.setRange(10, 2000)
+        self.wf_points_spin.setToolTip("Points along the whole path, spread by length.")
+        opt_form.addRow("Points on the path:", self.wf_points_spin)
+        self.wf_factor_spin = QSpinBox()
+        self.wf_factor_spin.setRange(1, 8)
+        self.wf_factor_spin.setPrefix("\u00d7 ")
+        self.wf_factor_spin.setToolTip("The nscf mesh is the scf mesh times this.")
+        opt_form.addRow("nscf mesh:", self.wf_factor_spin)
+        qrow = QWidget()
+        qlay = QHBoxLayout(qrow)
+        qlay.setContentsMargins(0, 0, 0, 0)
+        self.wf_qmesh_spins = []
+        for _axis in range(3):
+            spin = QSpinBox()
+            spin.setRange(1, 20)
+            qlay.addWidget(spin)
+            self.wf_qmesh_spins.append(spin)
+        qlay.addStretch(1)
+        opt_form.addRow("q grid (dispersion):", qrow)
+        self.wf_np_spin = QSpinBox()
+        self.wf_np_spin.setRange(1, 4096)
+        self.wf_np_spin.setToolTip(
+            "Default MPI process count written in the script. NP, or the scheduler's "
+            "SLURM_NTASKS / PBS_NP, overrides it when the job runs."
+        )
+        opt_form.addRow("MPI processes:", self.wf_np_spin)
+        self.wf_send_upf_check = QCheckBox(
+            "Send the scanned UPF files with the job (pseudo_dir = './')"
+        )
+        self.wf_send_upf_check.setToolTip(
+            "Submit to Cluster uploads the UPF files found by Scan (Control tab) "
+            "beside the inputs. Save writes pseudo_dir = './' and copies them too."
+        )
+        opt_form.addRow("", self.wf_send_upf_check)
+        outer.addWidget(opts)
+
+        self.wf_steps_label = QLabel()
+        self.wf_steps_label.setWordWrap(True)
+        self.wf_steps_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.wf_steps_label.setFont(QFont("Courier New", 9))
+        outer.addWidget(self.wf_steps_label)
+        outer.addStretch(1)
+
+        self.wf_optimize_combo.currentTextChanged.connect(self.update_preview)
+        for check in (
+            self.wf_phonon_gamma_check,
+            self.wf_phonon_disp_check,
+            self.wf_bands_check,
+            self.wf_dos_check,
+            self.wf_pdos_check,
+            self.wf_send_upf_check,
+        ):
+            check.toggled.connect(self.update_preview)
+        for spin in [self.wf_points_spin, self.wf_factor_spin, self.wf_np_spin] + self.wf_qmesh_spins:
+            spin.valueChanged.connect(self.update_preview)
+        return tab
+
     def _build_kpoints_tab(self) -> QWidget:
         tab = QWidget()
         outer = QVBoxLayout(tab)
@@ -510,6 +612,19 @@ class QeInputDialog(QDialog):
             self.units_combo.setCurrentText(
                 settings.get("position_units", writer.POSITION_UNITS[0])
             )
+            wf = workflow.options(settings)
+            self.wf_optimize_combo.setCurrentText(str(wf["wf_optimize"]))
+            self.wf_bands_check.setChecked(bool(wf["wf_bands"]))
+            self.wf_dos_check.setChecked(bool(wf["wf_dos"]))
+            self.wf_pdos_check.setChecked(bool(wf["wf_pdos"]))
+            self.wf_phonon_gamma_check.setChecked(bool(wf["wf_phonon_gamma"]))
+            self.wf_phonon_disp_check.setChecked(bool(wf["wf_phonon_dispersion"]))
+            self.wf_points_spin.setValue(int(wf["wf_path_points"]))
+            self.wf_factor_spin.setValue(int(wf["wf_nscf_factor"]))
+            for spin, value in zip(self.wf_qmesh_spins, list(wf["wf_qmesh"]) + [4, 4, 4]):
+                spin.setValue(max(1, int(value)))
+            self.wf_np_spin.setValue(int(wf["wf_np"]))
+            self.wf_send_upf_check.setChecked(bool(wf["wf_send_upf"]))
             self.structure_panel.apply_settings(settings)
         finally:
             self._updating = False
@@ -566,6 +681,21 @@ class QeInputDialog(QDialog):
             "pseudo_files": dict(self._pseudo_files),
             "position_units": self.units_combo.currentText(),
         }
+        settings.update(
+            {
+                "wf_optimize": self.wf_optimize_combo.currentText(),
+                "wf_bands": self.wf_bands_check.isChecked(),
+                "wf_dos": self.wf_dos_check.isChecked(),
+                "wf_pdos": self.wf_pdos_check.isChecked(),
+                "wf_phonon_gamma": self.wf_phonon_gamma_check.isChecked(),
+                "wf_phonon_dispersion": self.wf_phonon_disp_check.isChecked(),
+                "wf_path_points": self.wf_points_spin.value(),
+                "wf_nscf_factor": self.wf_factor_spin.value(),
+                "wf_qmesh": [spin.value() for spin in self.wf_qmesh_spins],
+                "wf_np": self.wf_np_spin.value(),
+                "wf_send_upf": self.wf_send_upf_check.isChecked(),
+            }
+        )
         settings.update(self.structure_panel.read_settings())
         return settings
 
@@ -599,16 +729,65 @@ class QeInputDialog(QDialog):
             return
 
         self.structure_panel.refresh_summary(self._cell)
+        is_workflow = workflow.is_workflow(settings)
+        self._refresh_workflow_tab(settings, is_workflow)
+        check = self._checked_settings(settings)
         try:
-            content = writer.build_input(self._cell, settings)
+            content = self._content(settings)
         except ValueError as exc:
             self.preview.setPlainText(f"! Invalid input: {exc}")
-            self._show_warnings(writer.validate(self._cell, settings))
+            self._show_warnings(writer.validate(self._cell, check))
             self.save_button.setEnabled(False)
             return
         self.preview.setPlainText(content)
-        self._show_warnings(writer.validate(self._cell, settings))
+        messages = writer.validate(self._cell, check)
+        if is_workflow:
+            messages += workflow.warnings(self._cell, settings)
+        self._show_warnings(messages)
         self.save_button.setEnabled(True)
+
+    @staticmethod
+    def _checked_settings(settings) -> dict:
+        """What validate() should look at: a workflow's own run is its scf."""
+        if workflow.is_workflow(settings):
+            return {**settings, "calculation": "scf"}
+        return settings
+
+    def _content(self, settings) -> str:
+        """The preview text: the input, or every file of the workflow."""
+        if workflow.is_workflow(settings):
+            return workflow.preview(workflow.build_workflow(self._cell, settings))
+        return writer.build_input(self._cell, settings)
+
+    def _refresh_workflow_tab(self, settings, is_workflow: bool) -> None:
+        self.calc_combo.setEnabled(not is_workflow)
+        self.calc_combo.setToolTip(
+            "Set by the Workflow tab while a workflow is chosen." if is_workflow else ""
+        )
+        self.save_button.setText("Save Workflow..." if is_workflow else "Save Input...")
+        wants_path = self.wf_bands_check.isChecked() or self.wf_phonon_disp_check.isChecked()
+        if self._cell is not None:
+            path = kpath.path_for(self._cell)
+            tag = "" if path.standard else " (generic; check it)"
+            self.wf_path_label.setText(f"{path.lattice}: {path.text()}{tag}")
+        self.wf_path_label.setEnabled(wants_path)
+        self.wf_points_spin.setEnabled(wants_path)
+        self.wf_factor_spin.setEnabled(self.wf_dos_check.isChecked() or self.wf_pdos_check.isChecked())
+        for spin in self.wf_qmesh_spins:
+            spin.setEnabled(self.wf_phonon_disp_check.isChecked())
+        if not is_workflow:
+            self.wf_steps_label.setText("Single run: the input on the Preview tab.")
+            return
+        try:
+            files = workflow.build_workflow(self._cell, settings)
+        except ValueError as exc:
+            self.wf_steps_label.setText(str(exc))
+            return
+        script = files[0].content.splitlines()
+        steps = [line[1:].rstrip() for line in script if line.startswith("#   ") and ". " in line]
+        self.wf_steps_label.setText(
+            f"{files[0].name} runs:\n" + "\n".join(steps)
+        )
 
     def _apply_auto_charge(self) -> None:
         if not self.auto_charge_check.isChecked() or self._get_molecule is None:
@@ -705,17 +884,20 @@ class QeInputDialog(QDialog):
         if not self._saved_path or not os.path.isfile(self._saved_path) or self._cell is None:
             return False
         try:
-            return writer.build_input(self._cell, self.read_settings()) == self._saved_content
+            return self._content(self.read_settings()) == self._saved_content
         except ValueError:
             return False
 
     def submit_to_cluster(self) -> None:
-        """Hand the written input to Job Manager. Writes it first when needed."""
+        """Hand the written input (or workflow) to Job Manager. Writes it first when needed."""
         path = self._saved_path if self._saved_is_current() else self._write_input(announce=False)
         if path is None:
             return  # nothing valid to write, or the save was cancelled
         name = os.path.splitext(os.path.basename(path))[0]
-        if not cluster_link.submit_to_cluster(self.parent(), path, name=name):
+        paths = [path] + list(self._saved_extra_paths)
+        if path.endswith(".sh") and name.startswith("run_"):
+            name = name[len("run_"):] + " workflow"
+        if not cluster_link.submit_to_cluster(self.parent(), paths, name=name):
             QMessageBox.warning(
                 self,
                 PLUGIN_NAME,
@@ -733,6 +915,8 @@ class QeInputDialog(QDialog):
             )
             return None
         settings = self.read_settings()
+        if workflow.is_workflow(settings):
+            return self._write_workflow(settings, announce)
         try:
             content = writer.build_input(self._cell, settings)
         except ValueError as exc:
@@ -756,9 +940,65 @@ class QeInputDialog(QDialog):
             return None
         self._saved_path = path
         self._saved_content = content
+        self._saved_extra_paths = []
         if announce:
             QMessageBox.information(
                 self, "Quantum ESPRESSO Input Generator", f"Wrote\n{os.path.abspath(path)}"
+            )
+        return path
+
+    def _write_workflow(self, settings, announce: bool) -> Optional[str]:
+        """Write the run script and every input beside it. The script's path, or None."""
+        try:
+            files = workflow.build_workflow(self._cell, settings)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Quantum ESPRESSO workflow", str(exc))
+            return None
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save the workflow script (the inputs are written beside it)",
+            files[0].name,
+            "Bash script (*.sh);;All files (*)",
+        )
+        if not path:
+            return None
+        folder = os.path.dirname(os.path.abspath(path))
+        written = []
+        try:
+            for index, item in enumerate(files):
+                target = path if index == 0 else os.path.join(folder, item.name)
+                with open(target, "w", encoding="utf-8", newline="\n") as handle:
+                    handle.write(item.content)
+                written.append(target)
+        except OSError as exc:
+            QMessageBox.critical(
+                self, "Quantum ESPRESSO Input Generator", f"Could not write the file:\n{exc}"
+            )
+            return None
+        upfs = []
+        if settings.get("wf_send_upf") and self._pseudo_files:
+            source = self.pseudo_search_edit.text().strip()
+            try:
+                pseudos.copy_into(self._pseudo_files, source, folder)
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(
+                    self, "Quantum ESPRESSO Input Generator", f"Could not copy the UPF files:\n{exc}"
+                )
+            upfs = [
+                os.path.join(folder, name)
+                for name in self._pseudo_files.values()
+                if os.path.isfile(os.path.join(folder, name))
+            ]
+        self._saved_path = path
+        self._saved_content = workflow.preview(files)
+        self._saved_extra_paths = written[1:] + upfs
+        if announce:
+            names = "\n".join(os.path.basename(item) for item in written)
+            QMessageBox.information(
+                self,
+                "Quantum ESPRESSO Input Generator",
+                f"Wrote {len(written)} files in\n{folder}\n\n{names}\n\n"
+                f"Run it there with: bash {os.path.basename(path)}",
             )
         return path
 

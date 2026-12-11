@@ -3,14 +3,16 @@
 import logging
 import os
 from .writer import default_settings
+from .workflow import WORKFLOW_DEFAULTS
 
 PLUGIN_NAME = "Quantum ESPRESSO Input Generator"
-PLUGIN_VERSION = "0.16.0"
+PLUGIN_VERSION = "0.17.0"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Generate Quantum ESPRESSO pw.x inputs from the current molecule "
     "(in a vacuum box) or from a CIF crystal structure, with supercells, "
-    "k-point meshes and pseudopotential filename patterns."
+    "k-point meshes and pseudopotential filename patterns, and multi-step "
+    "workflows (relax, bands, DOS, PDOS, phonons) run by one script."
 )
 PLUGIN_CATEGORY = "Export"
 PLUGIN_TAGS = ["DFT", "Generator"]
@@ -29,7 +31,9 @@ _dialog_opened = False
 
 
 def get_default_settings():
-    return default_settings()
+    settings = default_settings()
+    settings.update({key: list(value) if isinstance(value, list) else value for key, value in WORKFLOW_DEFAULTS.items()})
+    return settings
 
 
 current_settings = get_default_settings()

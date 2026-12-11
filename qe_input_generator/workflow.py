@@ -1,0 +1,533 @@
+"""Multi-step Quantum ESPRESSO workflows: every input plus one run script.
+
+A workflow is an scf run with the steps that build on it, all reading the same
+``prefix`` and ``outdir``. Those steps share the scf's ``.save`` directory, so
+they run as one job, one after another in one directory, driven by a bash
+script, rather than as separate jobs that would each get their own directory:
+
+    [relax | vc-relax] -> scf -> [ph.x at Gamma -> dynmat.x]
+                              -> [ph.x on a q grid -> q2r.x -> matdyn.x path + DOS]
+                              -> [bands -> bands.x]
+                              -> [nscf -> dos.x, projwfc.x]
+
+Phonons come straight after the scf, before a bands or nscf run replaces its
+wavefunctions. After an optimisation the script copies the final
+CELL_PARAMETERS and ATOMIC_POSITIONS from its output into every later pw.x
+input, so the later steps run on the optimised structure. Bands and nscf runs
+need more bands than the scf; unless nbnd is set, the script counts the
+electrons in the scf output and writes nbnd in (occupied + half again, at
+least 8 more).
+
+Outputs are named after their inputs (``si.bands.in`` -> ``si.bands.out``) and
+the post-processing files after the prefix, which is what the Quantum ESPRESSO
+Result Analyzer looks for beside an output.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+from . import kpath
+from .cell_model import Cell, looks_like_slab
+from .writer import (
+    build_input,
+    default_settings,
+    effective_mesh,
+    parse_keywords,
+    split_cards,
+)
+
+OPTIMIZE_CHOICES = ("None", "relax", "vc-relax")
+
+NBND_PLACEHOLDER = "@NBND@"
+
+#: Settings keys of the workflow, with their defaults.
+WORKFLOW_DEFAULTS: Dict[str, object] = {
+    "wf_optimize": "None",
+    "wf_bands": False,
+    "wf_dos": False,
+    "wf_pdos": False,
+    "wf_phonon_gamma": False,
+    "wf_phonon_dispersion": False,
+    "wf_path_points": 120,
+    "wf_nscf_factor": 2,
+    "wf_qmesh": [4, 4, 4],
+    "wf_np": 4,
+    "wf_send_upf": False,
+}
+
+PHONON_CONV_THR = 1e-10
+
+
+@dataclass(frozen=True)
+class WorkflowFile:
+    name: str
+    content: str
+
+
+@dataclass(frozen=True)
+class Step:
+    input: str
+    output: str
+    program: str  # script variable: PW, PH, ...
+    note: str
+    pw: bool = False
+
+
+def options(settings: Optional[Dict]) -> Dict:
+    merged = dict(WORKFLOW_DEFAULTS)
+    merged.update({k: v for k, v in (settings or {}).items() if k in WORKFLOW_DEFAULTS})
+    if merged["wf_optimize"] not in OPTIMIZE_CHOICES:
+        merged["wf_optimize"] = "None"
+    return merged
+
+
+def is_workflow(settings: Optional[Dict]) -> bool:
+    """True when anything beyond a single pw.x input is asked for."""
+    opts = options(settings)
+    return opts["wf_optimize"] != "None" or any(
+        opts[key]
+        for key in ("wf_bands", "wf_dos", "wf_pdos", "wf_phonon_gamma", "wf_phonon_dispersion")
+    )
+
+
+def script_name(settings: Optional[Dict]) -> str:
+    return f"run_{_prefix(settings)}.sh"
+
+
+def _prefix(settings: Optional[Dict]) -> str:
+    return str((settings or {}).get("prefix") or "pwscf").strip() or "pwscf"
+
+
+def _q(text: str) -> str:
+    return "'" + str(text).replace("'", "") + "'"
+
+
+def _without_kpoints(extra_cards: str) -> str:
+    cards, _stray = split_cards(extra_cards or "")
+    return "\n\n".join(block for name, block in cards if name != "K_POINTS")
+
+
+def _user_sets_nbnd(settings: Dict) -> bool:
+    if int(settings.get("nbnd", 0) or 0) > 0:
+        return True
+    extra = (settings.get("extra_namelists") or {}).get("SYSTEM", "") or ""
+    pairs, _errors = parse_keywords(extra)
+    return any(key.strip().lower() == "nbnd" for key, _ in pairs)
+
+
+def _with_nbnd_placeholder(text: str) -> str:
+    start = text.index("&SYSTEM")
+    end = text.index("\n/", start)
+    return text[:end] + f"\n  nbnd = {NBND_PLACEHOLDER}" + text[end:]
+
+
+def _nscf_mesh(cell: Cell, settings: Dict, factor: int) -> List[int]:
+    mesh = effective_mesh(cell, settings)
+    slab = looks_like_slab(cell) and settings.get("slab_kpoints_c1", True)
+    out = []
+    for axis, value in enumerate(mesh):
+        if slab and axis == 2:
+            out.append(1)
+        else:
+            out.append(max(1, int(value)) * max(1, int(factor)))
+    return out
+
+
+def _namelist(name: str, entries: List[Tuple[str, str]]) -> str:
+    width = max(len(key) for key, _ in entries)
+    rows = [f"&{name}"] + [f"  {key:<{width}} = {value}" for key, value in entries] + ["/"]
+    return "\n".join(rows)
+
+
+def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
+    """What the user should know about this workflow; empty for a plain run."""
+    settings = {**default_settings(), **(settings or {})}
+    opts = options(settings)
+    if not is_workflow(settings):
+        return []
+    notes: List[str] = []
+    if opts["wf_bands"] or opts["wf_phonon_dispersion"]:
+        path = kpath.path_for(cell)
+        if not path.standard:
+            notes.append(
+                f"No standard k path is known for this {path.lattice} cell; the path "
+                f"{path.text(ascii=True)} through the zone-face centres is written. Edit it in the "
+                "bands input if needed."
+            )
+        elif path.lattice == "simple cubic" and len(cell.atoms) > 2:
+            notes.append(
+                "This cubic cell is written with the simple-cubic path. For an fcc or bcc "
+                "crystal, tick 'Reduce to the primitive cell' on the Structure tab to get "
+                "the textbook path and unfolded bands."
+            )
+    if opts["wf_phonon_gamma"] or opts["wf_phonon_dispersion"]:
+        if settings.get("assume_isolated", "").split()[0] not in ("none", ""):
+            notes.append("ph.x does not support assume_isolated; remove it for phonons.")
+        if settings.get("vdw") in ("xdm", "ts-vdw"):
+            notes.append(f"ph.x does not support vdw_corr = {settings.get('vdw')}.")
+        if float(settings.get("conv_thr", 1e-8)) > PHONON_CONV_THR:
+            notes.append(
+                f"Phonons need a tight scf: the workflow's scf uses conv_thr = {PHONON_CONV_THR:g}."
+            )
+    if opts["wf_optimize"] != "None":
+        notes.append(
+            f"The {opts['wf_optimize']} output's final structure is copied into every later "
+            "pw.x input when the script runs; k paths and meshes keep the starting cell's "
+            "crystal coordinates."
+        )
+    return notes
+
+
+def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[WorkflowFile]:
+    """The run script (first) and every input it runs. Raises ValueError when impossible."""
+    settings = {**default_settings(), **(settings or {})}
+    opts = options(settings)
+    prefix = _prefix(settings)
+    outdir = str(settings.get("outdir") or "./out")
+    if opts["wf_send_upf"]:
+        settings["pseudo_dir"] = "./"
+    spin = bool(settings.get("nspin"))
+    nscf_needed = bool(opts["wf_dos"] or opts["wf_pdos"])
+    if nscf_needed and settings.get("kpoint_mode") == "Gamma point only":
+        raise ValueError(
+            "A DOS needs a k-point mesh; choose an automatic mesh on the K-points tab."
+        )
+    placeholder = not _user_sets_nbnd(settings)
+    base_cards = _without_kpoints(settings.get("extra_cards", ""))
+
+    files: List[WorkflowFile] = []
+    steps: List[Step] = []
+    nbnd_targets: List[str] = []
+
+    def pw(step_name: str, overrides: Dict, note: str, needs_nbnd: bool = False) -> None:
+        text = build_input(cell, {**settings, **overrides})
+        if needs_nbnd and placeholder:
+            text = _with_nbnd_placeholder(text)
+            nbnd_targets.append(f"{prefix}.{step_name}.in")
+        name = f"{prefix}.{step_name}.in"
+        files.append(WorkflowFile(name, text))
+        steps.append(Step(name, f"{prefix}.{step_name}.out", "PW", note, pw=True))
+
+    def other(step_name: str, program: str, text: str, note: str) -> None:
+        name = f"{prefix}.{step_name}.in"
+        files.append(WorkflowFile(name, text.rstrip("\n") + "\n"))
+        steps.append(Step(name, f"{prefix}.{step_name}.out", program, note))
+
+    quiet = {"tprnfor": False, "tstress": False}
+
+    optimize = opts["wf_optimize"]
+    if optimize != "None":
+        pw(optimize, {"calculation": optimize}, f"pw.x {optimize}: optimise the structure")
+
+    phonons = bool(opts["wf_phonon_gamma"] or opts["wf_phonon_dispersion"])
+    scf = {"calculation": "scf"}
+    if phonons:
+        scf["conv_thr"] = min(float(settings.get("conv_thr", 1e-8)), PHONON_CONV_THR)
+    pw("scf", scf, "pw.x scf: self-consistent charge density")
+
+    insulator = settings.get("occupations") == "fixed" and not looks_like_slab(cell)
+    if opts["wf_phonon_gamma"]:
+        entries = [
+            ("prefix", _q(prefix)),
+            ("outdir", _q(outdir)),
+            ("tr2_ph", "1.0d-14"),
+        ]
+        if insulator:
+            entries.append(("epsil", ".true."))
+        entries.append(("fildyn", _q(f"{prefix}.dynG")))
+        other(
+            "phG",
+            "PH",
+            f"phonons at Gamma\n{_namelist('INPUTPH', entries)}\n0.0 0.0 0.0",
+            "ph.x: phonons at Gamma" + (" with the dielectric tensor and Born charges" if insulator else ""),
+        )
+        other(
+            "dynmat",
+            "DYNMAT",
+            _namelist("INPUT", [("fildyn", _q(f"{prefix}.dynG")), ("asr", "'crystal'")]),
+            "dynmat.x: modes and IR intensities with the acoustic sum rule",
+        )
+
+    path = None
+    if opts["wf_bands"] or opts["wf_phonon_dispersion"]:
+        path = kpath.path_for(cell)
+    points = max(10, int(opts["wf_path_points"]))
+
+    if opts["wf_phonon_dispersion"]:
+        qmesh = [max(1, int(v)) for v in (opts["wf_qmesh"] or [4, 4, 4])][:3]
+        while len(qmesh) < 3:
+            qmesh.append(1)
+        if looks_like_slab(cell):
+            qmesh[2] = 1
+        other(
+            "ph",
+            "PH",
+            "phonons on a q grid\n"
+            + _namelist(
+                "INPUTPH",
+                [
+                    ("prefix", _q(prefix)),
+                    ("outdir", _q(outdir)),
+                    ("tr2_ph", "1.0d-14"),
+                    ("ldisp", ".true."),
+                    ("nq1", str(qmesh[0])),
+                    ("nq2", str(qmesh[1])),
+                    ("nq3", str(qmesh[2])),
+                    ("fildyn", _q(f"{prefix}.dyn")),
+                ],
+            ),
+            f"ph.x: dynamical matrices on a {qmesh[0]}x{qmesh[1]}x{qmesh[2]} q grid",
+        )
+        other(
+            "q2r",
+            "Q2R",
+            _namelist(
+                "INPUT",
+                [("fildyn", _q(f"{prefix}.dyn")), ("zasr", "'crystal'"), ("flfrc", _q(f"{prefix}.fc"))],
+            ),
+            "q2r.x: real-space force constants",
+        )
+        other(
+            "matdyn",
+            "MATDYN",
+            _namelist(
+                "INPUT",
+                [
+                    ("asr", "'crystal'"),
+                    ("flfrc", _q(f"{prefix}.fc")),
+                    ("flfrq", _q(f"{prefix}.freq")),
+                    ("flvec", _q(f"{prefix}.modes")),
+                    ("q_in_band_form", ".true."),
+                    ("q_in_cryst_coord", ".true."),
+                ],
+            )
+            + "\n"
+            + kpath.qpoint_list(cell, path, points),
+            f"matdyn.x: phonon dispersion along {path.text(ascii=True)}",
+        )
+        dos_mesh = [16, 16, 1 if looks_like_slab(cell) else 16]
+        other(
+            "phdos",
+            "MATDYN",
+            _namelist(
+                "INPUT",
+                [
+                    ("asr", "'crystal'"),
+                    ("flfrc", _q(f"{prefix}.fc")),
+                    ("dos", ".true."),
+                    ("nk1", str(dos_mesh[0])),
+                    ("nk2", str(dos_mesh[1])),
+                    ("nk3", str(dos_mesh[2])),
+                    ("fldos", _q(f"{prefix}.phdos")),
+                    ("flfrq", "' '"),
+                    ("flvec", "' '"),
+                ],
+            ),
+            "matdyn.x: phonon DOS",
+        )
+
+    if opts["wf_bands"]:
+        card = kpath.kpoints_card(cell, path, points)
+        cards = "\n\n".join(block for block in (base_cards, card) if block)
+        pw(
+            "bands",
+            {**quiet, "calculation": "bands", "extra_cards": cards},
+            f"pw.x bands: eigenvalues along {path.text(ascii=True)}",
+            needs_nbnd=True,
+        )
+        components = (1, 2) if spin else (None,)
+        for component in components:
+            tag = {None: "", 1: ".up", 2: ".dn"}[component]
+            entries = [
+                ("prefix", _q(prefix)),
+                ("outdir", _q(outdir)),
+                ("filband", _q(f"{prefix}.bands{tag}.dat")),
+                ("lsym", ".true."),
+            ]
+            if component:
+                entries.append(("spin_component", str(component)))
+            other(
+                f"bandsx{tag}",
+                "BANDSX",
+                _namelist("BANDS", entries),
+                "bands.x: band data with the symmetry of each level"
+                + (f" (spin {'up' if component == 1 else 'down'})" if component else ""),
+            )
+
+    if nscf_needed:
+        mesh = _nscf_mesh(cell, settings, int(opts["wf_nscf_factor"]))
+        shift = [int(v) for v in settings.get("kshift", [0, 0, 0])]
+        if settings.get("kpoint_mode") == "Automatic (spacing)":
+            shift = [0, 0, 0]
+        pw(
+            "nscf",
+            {
+                **quiet,
+                "calculation": "nscf",
+                "occupations": "tetrahedra_opt",
+                "kpoint_mode": "Automatic mesh",
+                "kmesh": mesh,
+                "kshift": shift,
+                "slab_kpoints_c1": False,
+                "extra_cards": base_cards,
+            },
+            f"pw.x nscf: a {mesh[0]}x{mesh[1]}x{mesh[2]} mesh for the DOS",
+            needs_nbnd=True,
+        )
+        if opts["wf_dos"]:
+            other(
+                "dos",
+                "DOSX",
+                _namelist(
+                    "DOS",
+                    [
+                        ("prefix", _q(prefix)),
+                        ("outdir", _q(outdir)),
+                        ("fildos", _q(f"{prefix}.dos")),
+                        ("DeltaE", "0.01"),
+                    ],
+                ),
+                "dos.x: total DOS",
+            )
+        if opts["wf_pdos"]:
+            other(
+                "projwfc",
+                "PROJWFC",
+                _namelist(
+                    "PROJWFC",
+                    [
+                        ("prefix", _q(prefix)),
+                        ("outdir", _q(outdir)),
+                        ("filpdos", _q(prefix)),
+                        ("DeltaE", "0.01"),
+                    ],
+                ),
+                "projwfc.x: DOS projected on atoms and orbitals",
+            )
+
+    script = _script(settings, opts, steps, optimize, nbnd_targets)
+    return [WorkflowFile(script_name(settings), script)] + files
+
+
+def _script(settings, opts, steps: List[Step], optimize: str, nbnd_targets: List[str]) -> str:
+    prefix = _prefix(settings)
+    np_default = max(1, int(opts["wf_np"]))
+    width = max(len(step.input) for step in steps)
+    lines = [
+        "#!/bin/bash",
+        f"# Quantum ESPRESSO workflow for '{prefix}', written by the MoleditPy",
+        "# Quantum ESPRESSO Input Generator. Every step runs in this directory, in",
+        "# order, and the script stops at the first step that fails.",
+        "#",
+        f"#   bash {script_name(settings)}        (or submit it with Job Manager)",
+        "#",
+    ]
+    for number, step in enumerate(steps, 1):
+        lines.append(f"#   {number:>2}. {step.input:<{width}}  {step.note}")
+    lines += [
+        "",
+        "set -eu",
+        'cd "$(dirname "$0")"',
+        "",
+        f"# MPI processes: NP if set, else the scheduler's task count, else {np_default}.",
+        f"NP=${{NP:-${{SLURM_NTASKS:-${{PBS_NP:-{np_default}}}}}}}",
+        "# How each program is started. Edit to match the machine (srun, full paths, ...).",
+        'MPI="mpirun -np $NP"',
+        'PW="$MPI pw.x"',
+    ]
+    used = {step.program for step in steps}
+    commands = {
+        "PH": 'PH="$MPI ph.x"',
+        "DYNMAT": 'DYNMAT="dynmat.x"',
+        "Q2R": 'Q2R="q2r.x"',
+        "MATDYN": 'MATDYN="matdyn.x"',
+        "BANDSX": 'BANDSX="$MPI bands.x"',
+        "DOSX": 'DOSX="dos.x"',
+        "PROJWFC": 'PROJWFC="$MPI projwfc.x"',
+    }
+    lines += [commands[key] for key in commands if key in used]
+    lines += [
+        "",
+        "# run <input> <output> <program...>: run one step; stop unless it ends with JOB DONE.",
+        "run() {",
+        '    local input=$1 output=$2',
+        "    shift 2",
+        "    echo \"$(date '+%Y-%m-%d %H:%M:%S')  $*  -in $input  > $output\"",
+        '    if ! "$@" -in "$input" > "$output"; then',
+        '        echo "Stopped: $* failed on $input; see $output" >&2',
+        "        exit 1",
+        "    fi",
+        '    if ! grep -q "JOB DONE" "$output"; then',
+        '        echo "Stopped: $output does not end with JOB DONE" >&2',
+        "        exit 1",
+        "    fi",
+        "}",
+    ]
+    if optimize != "None":
+        lines += [
+            "",
+            "# take_geometry <optimisation output> <pw.x input>: replace the input's",
+            "# CELL_PARAMETERS and ATOMIC_POSITIONS cards with the final ones.",
+            "take_geometry() {",
+            "    awk -v out=\"$1\" '",
+            "        BEGIN {",
+            "            while ((getline line < out) > 0) {",
+            '                if (line ~ /Begin final coordinates/) { grab = 1; card = ""; continue }',
+            "                if (line ~ /End final coordinates/) { grab = 0; continue }",
+            "                if (!grab) continue",
+            '                if (line ~ /^CELL_PARAMETERS/ || line ~ /^ATOMIC_POSITIONS/) { split(line, w, /[ ({]/); card = w[1]; block[card] = line; continue }',
+            '                if (line ~ /^[ \\t]*$/) { card = ""; continue }',
+            '                if (card != "") block[card] = block[card] "\\n" line',
+            "            }",
+            "        }",
+            '        /^CELL_PARAMETERS/ || /^ATOMIC_POSITIONS/ {',
+            "            split($0, w, /[ ({]/)",
+            "            if (w[1] in block) { print block[w[1]]; skip = 1; next }",
+            "        }",
+            '        skip && /^[ \\t]*$/ { skip = 0 }',
+            "        !skip { print }",
+            "    ' \"$2\" > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"",
+            "}",
+        ]
+    if nbnd_targets:
+        lines += [
+            "",
+            "# Bands for the bands and nscf runs: the occupied ones plus half again",
+            "# (at least 8 more), from the electron count the scf output reports.",
+            "count_bands() {",
+            "    awk '/number of electrons/ && !n { for (i = 1; i <= NF; i++) if ($i == \"=\") { n = $(i + 1) + 0; break } }",
+            "         END { occ = int((n + 1) / 2); extra = int(occ / 2); if (extra < 8) extra = 8; print occ + extra }' \"$1\"",
+            "}",
+        ]
+    lines += ["", 'echo "Workflow started on $(hostname), $NP MPI processes"']
+    later_pw = [step.input for step in steps if step.pw][1:]
+    for step in steps:
+        lines.append(f"run {step.input} {step.output} ${step.program}")
+        if optimize != "None" and step.input == f"{prefix}.{optimize}.in":
+            lines.append('grep -q "End final coordinates" ' + step.output + " || {")
+            lines.append(f'    echo "Stopped: the {optimize} did not reach a final structure; see {step.output}" >&2')
+            lines.append("    exit 1")
+            lines.append("}")
+            for target in later_pw:
+                lines.append(f"take_geometry {step.output} {target}")
+        if step.input == f"{prefix}.scf.in" and nbnd_targets:
+            lines.append(f"NBND=$(count_bands {step.output})")
+            lines.append('echo "nbnd = $NBND for the band and DOS runs"')
+            for target in nbnd_targets:
+                lines.append(
+                    f'sed "s/{NBND_PLACEHOLDER}/$NBND/" {target} > {target}.tmp && mv {target}.tmp {target}'
+                )
+    lines += ['echo "$(date \'+%Y-%m-%d %H:%M:%S\')  Workflow finished"', ""]
+    return "\n".join(lines)
+
+
+def preview(files: List[WorkflowFile]) -> str:
+    """All files of a workflow as one text, each under a header line."""
+    parts = []
+    for item in files:
+        parts.append(f"# ===== {item.name} " + "=" * max(4, 60 - len(item.name)))
+        parts.append(item.content.rstrip("\n"))
+        parts.append("")
+    return "\n".join(parts) + "\n"
