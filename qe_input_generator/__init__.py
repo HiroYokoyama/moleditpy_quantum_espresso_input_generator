@@ -6,7 +6,7 @@ from .writer import default_settings
 from .workflow import WORKFLOW_DEFAULTS
 
 PLUGIN_NAME = "Quantum ESPRESSO Input Generator"
-PLUGIN_VERSION = "0.17.2"
+PLUGIN_VERSION = "0.17.3"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Generate Quantum ESPRESSO pw.x inputs from the current molecule "
