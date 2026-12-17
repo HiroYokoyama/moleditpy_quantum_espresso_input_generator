@@ -376,3 +376,47 @@ def test_crystal_positions_round_trip_through_the_lattice(water_cell):
 
 def test_build_preview_matches_build_input(water_cell):
     assert writer.build_preview(water_cell) == writer.build_input(water_cell)
+
+
+# -- checked against pw.x 7.4.1 ---------------------------------------------
+
+
+@pytest.mark.parametrize("calculation", ["md", "vc-md"])
+def test_dynamics_turns_symmetry_off(water_cell, calculation):
+    """pw.x's random starting velocities break the symmetry; with it on, a
+    crystal run stopped in checkallsym at the second step."""
+    entries = namelist(writer.build_input(water_cell, {"calculation": calculation}), "SYSTEM")
+    assert entries["nosym"] == ".true."
+
+
+@pytest.mark.parametrize("calculation", ["scf", "relax", "vc-relax"])
+def test_other_runs_keep_symmetry(water_cell, calculation):
+    entries = namelist(writer.build_input(water_cell, {"calculation": calculation}), "SYSTEM")
+    assert "nosym" not in entries
+
+
+def test_a_typed_nosym_still_wins_in_dynamics(water_cell):
+    text = writer.build_input(
+        water_cell, {"calculation": "md", "extra_namelists": {"SYSTEM": "nosym = .false."}}
+    )
+    assert namelist(text, "SYSTEM")["nosym"] == ".false."
+
+
+def test_fixed_occupations_with_spin_warns_without_tot_magnetization(water_cell):
+    """pw.x stops at once: 'fixed occupations and lsda need tot_magnetization'."""
+    settings = {"occupations": "fixed", "nspin": True}
+    assert any("tot_magnetization" in m for m in writer.validate(water_cell, settings))
+    settings["extra_namelists"] = {"SYSTEM": "tot_magnetization = 2"}
+    assert not any("tot_magnetization" in m for m in writer.validate(water_cell, settings))
+    assert not any(
+        "tot_magnetization" in m
+        for m in writer.validate(water_cell, {"occupations": "smearing", "nspin": True})
+    )
+
+
+def test_an_upper_case_band_path_is_recognised(water_cell):
+    settings = {
+        "calculation": "bands",
+        "extra_cards": "K_POINTS CRYSTAL_B\n2\n0 0 0 10\n0.5 0 0 1\n",
+    }
+    assert not any("replace it with a path" in m for m in writer.validate(water_cell, settings))

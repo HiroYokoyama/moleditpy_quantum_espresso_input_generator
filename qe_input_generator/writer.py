@@ -379,6 +379,12 @@ def build_system(cell: Cell, settings: Dict) -> str:
         for index in range(len(counts)):
             entries.append((f"starting_magnetization({index + 1})", magnetization))
 
+    if settings.get("calculation", "scf") in ("md", "vc-md"):
+        # pw.x gives the ions random starting velocities at tempw, which break
+        # the crystal's symmetry; with symmetry on it stops in checkallsym at
+        # the second step.
+        entries.append(("nosym", True))
+
     return _namelist("SYSTEM", entries, extra_keywords(settings, "SYSTEM"))
 
 
@@ -583,7 +589,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
             f"A '{calculation}' run reads the charge density from a previous scf run — keep the "
             "same prefix and outdir, and do not delete the .save directory."
         )
-    path_kpoints = custom_kpoints is not None and custom_kpoints.split()[1:2] in (
+    path_kpoints = custom_kpoints is not None and custom_kpoints.lower().split()[1:2] in (
         ["crystal_b"], ["tpiba_b"], ["{crystal_b}"], ["{tpiba_b}"], ["(crystal_b)"], ["(tpiba_b)"]
     )
     if calculation == "bands" and not path_kpoints:
@@ -607,6 +613,16 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
             "converge the k-point mesh and compare smearing."
         )
 
+    system_keys = {_key_name(key) for key, _ in parse_keywords(extra_keywords(settings, "SYSTEM"))[0]}
+    if (
+        settings.get("nspin")
+        and settings.get("occupations") == "fixed"
+        and "tot_magnetization" not in system_keys
+    ):
+        messages.append(
+            "nspin = 2 with fixed occupations needs tot_magnetization — pw.x stops at once "
+            "without it. Add tot_magnetization under Additional &SYSTEM, or use smearing."
+        )
     if settings.get("nspin") and abs(float(settings.get("starting_magnetization", 0.5))) < 1e-9:
         messages.append(
             "nspin = 2 with starting_magnetization = 0 falls straight back to the non-magnetic "
