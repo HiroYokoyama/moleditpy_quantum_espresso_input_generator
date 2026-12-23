@@ -417,11 +417,15 @@ def test_makov_payne_is_refused_where_pw_x_would_stop(water_cell, water_cube):
         )
 
 
-def test_makov_payne_leaves_a_typed_lattice_alone(water_cell):
-    settings = {**MAKOV_PAYNE, "extra_namelists": {"SYSTEM": "ibrav = 1\nA = 12.0"}}
-    entries = namelist(writer.build_input(water_cell, settings), "SYSTEM")
-    assert entries["ibrav"] == "1" and entries["A"] == "12.0"
-    assert "celldm(1)" not in entries
+@pytest.mark.parametrize("typed", ["ibrav = 1\nA = 12.0", "celldm(1) = 20.0", "ibrav = 0"])
+def test_makov_payne_refuses_a_typed_lattice(water_cube, typed):
+    """pw.x stops on each: ibrav = 0, or another ibrav beside CELL_PARAMETERS."""
+    settings = {**MAKOV_PAYNE, "extra_namelists": {"SYSTEM": typed}}
+    with pytest.raises(ValueError, match="from Additional &SYSTEM"):
+        writer.build_input(water_cube, settings)
+    # Without makov-payne typed keywords are written as before.
+    settings["assume_isolated"] = "martyna-tuckerman"
+    assert "CELL_PARAMETERS" in writer.build_input(water_cube, settings)
 
 
 def test_a_cubic_box_keeps_ibrav_0_without_makov_payne(water_cube):

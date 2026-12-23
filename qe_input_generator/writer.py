@@ -346,8 +346,18 @@ def _makov_payne_side(cell: Cell, settings: Dict) -> float:
     """
     if _isolated_in_input(settings)[0] not in ("makov-payne", "m-p", "mp"):
         return 0.0
-    if {"ibrav", "celldm(1)", "a"} & set(_typed_system(settings)):
-        return 0.0  # the lattice is typed in by hand
+    typed = [
+        key
+        for key in _typed_system(settings)
+        if key in ("ibrav", "a", "b", "c", "cosab", "cosac", "cosbc") or key.startswith("celldm")
+    ]
+    if typed:
+        # Every such input stops: pw.x refuses ibrav = 0 with makov-payne, and any other
+        # ibrav together with the CELL_PARAMETERS card ("redundant data").
+        raise ValueError(
+            "assume_isolated = 'makov-payne' is written with ibrav = 1 and celldm(1) from the "
+            f"structure. Remove {', '.join(typed)} from Additional &SYSTEM."
+        )
     if _needs_cell(settings.get("calculation", "scf")):
         raise ValueError(
             "assume_isolated = 'makov-payne' needs a cell that stays cubic. Use relax instead "
