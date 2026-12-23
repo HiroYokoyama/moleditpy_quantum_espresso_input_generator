@@ -150,6 +150,15 @@ def test_dialog_writes_assume_isolated(dialog):
     assert dialog.persistent_settings["assume_isolated"] == "martyna-tuckerman"
 
 
+def test_dialog_blocks_makov_payne_until_the_box_is_cubic(dialog):
+    dialog.isolated_combo.setCurrentText("makov-payne")
+    assert "Force a cubic box" in dialog.preview.toPlainText()
+    assert not dialog.save_button.isEnabled()
+    dialog.structure_panel.cubic_check.setChecked(True)
+    assert "celldm(1)" in dialog.preview.toPlainText()
+    assert dialog.save_button.isEnabled()
+
+
 def test_dialog_omits_assume_isolated_by_default(dialog):
     assert "assume_isolated" not in dialog.preview.toPlainText()
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
+
 from .cell_model import (
     Cell,
     kpoint_mesh_from_density,
@@ -45,6 +47,8 @@ ASSUME_ISOLATED = (
 )
 
 POSITION_UNITS = ("crystal (fractional)", "angstrom")
+
+BOHR_IN_ANGSTROM = 0.529177210903
 
 # Namelists that take free-form keywords, in the order pw.x reads them.
 NAMELISTS = ("CONTROL", "SYSTEM", "ELECTRONS", "IONS", "CELL")
@@ -300,12 +304,22 @@ def assume_isolated_keyword(settings: Dict) -> str:
     return choice
 
 
-def _isolated_in_input(settings: Dict) -> Tuple[str, str]:
-    """(assume_isolated, esm_bc) as pw.x reads them, typed keywords included."""
-    typed = {
+def _typed_system(settings: Dict) -> Dict[str, str]:
+    """The keywords typed for &SYSTEM, without the quotes around their values."""
+    return {
         _key_name(key): value.strip("'\" ")
         for key, value in parse_keywords(extra_keywords(settings, "SYSTEM"))[0]
     }
+
+
+def occupations_in_input(settings: Dict) -> str:
+    """The occupations pw.x reads; a typed keyword replaces the choice in the dialog."""
+    return _typed_system(settings).get("occupations", settings.get("occupations", "smearing"))
+
+
+def _isolated_in_input(settings: Dict) -> Tuple[str, str]:
+    """(assume_isolated, esm_bc) as pw.x reads them, typed keywords included."""
+    typed = _typed_system(settings)
     isolated = typed.get("assume_isolated", assume_isolated_keyword(settings))
     # pw.x's own default, 'pbc', is a periodic calculation without ESM.
     return isolated, typed.get("esm_bc", "bc1") if isolated == "esm" else ""
@@ -321,6 +335,38 @@ def _esm_shift(cell: Cell, settings: Dict) -> float:
     middle = heights[widest] + gaps[widest] / 2.0 + 0.5  # opposite to the vacuum's middle
     shift = round(middle) - middle
     return shift if abs(shift) > 1e-6 else 0.0
+
+
+def _makov_payne_side(cell: Cell, settings: Dict) -> float:
+    """Side in Angstrom of the cubic cell to write as ibrav = 1, or 0.0 for ibrav = 0.
+
+    pw.x takes makov-payne only with ibrav = 1, 2 or 3 and stops with ibrav = 0,
+    even when CELL_PARAMETERS describe a cube. Raises ValueError where the
+    structure cannot be written that way.
+    """
+    if _isolated_in_input(settings)[0] not in ("makov-payne", "m-p", "mp"):
+        return 0.0
+    if {"ibrav", "celldm(1)", "a"} & set(_typed_system(settings)):
+        return 0.0  # the lattice is typed in by hand
+    if _needs_cell(settings.get("calculation", "scf")):
+        raise ValueError(
+            "assume_isolated = 'makov-payne' needs a cell that stays cubic. Use relax instead "
+            "of a variable-cell run."
+        )
+    if "CELL_PARAMETERS" in user_cards(settings):
+        raise ValueError(
+            "assume_isolated = 'makov-payne' is written with ibrav = 1, which excludes a "
+            "CELL_PARAMETERS card. Remove the card."
+        )
+    lattice = np.asarray(cell.lattice, dtype=float)
+    side = abs(float(np.linalg.det(lattice))) ** (1.0 / 3.0)
+    cube = np.eye(3) * side * side
+    if np.linalg.det(lattice) <= 0 or np.abs(lattice @ lattice.T - cube).max() > 1e-5 * side * side:
+        raise ValueError(
+            "assume_isolated = 'makov-payne' needs a cubic cell (a = b = c, all angles 90 "
+            "degrees). Tick 'Force a cubic box' on the Structure tab, or use martyna-tuckerman."
+        )
+    return side
 
 
 def _needs_ions(calculation: str) -> bool:
@@ -359,8 +405,9 @@ def build_control(settings: Dict) -> str:
 
 def build_system(cell: Cell, settings: Dict) -> str:
     _, counts = sorted_by_species(cell)
+    side = _makov_payne_side(cell, settings)
     entries: List[Tuple[str, object]] = [
-        ("ibrav", 0),
+        *([("ibrav", 1), ("celldm(1)", side / BOHR_IN_ANGSTROM)] if side else [("ibrav", 0)]),
         ("nat", len(cell.atoms)),
         ("ntyp", len(counts)),
         ("ecutwfc", float(settings.get("ecutwfc", 60.0))),
@@ -485,8 +532,12 @@ def build_atomic_positions(cell: Cell, settings: Dict) -> str:
     lines = ["ATOMIC_POSITIONS " + ("crystal" if crystal else "angstrom")]
     atoms, _ = sorted_by_species(cell)
     shift = _esm_shift(cell, settings)
+    side = _makov_payne_side(cell, settings)
     for atom in atoms:
         values = atom.fract if crystal else atom.cart
+        if side and not crystal:
+            # ibrav = 1 puts a, b, c along x, y, z; the cube may be turned here.
+            values = np.asarray(cell.lattice, dtype=float) @ np.asarray(atom.cart, dtype=float) / side
         if shift:
             height = float(atom.fract[2]) + shift
             height -= round(height)
@@ -548,7 +599,8 @@ def build_input(cell: Cell, settings: Optional[Dict] = None) -> str:
     replaced = {name: block for name, block in cards if name in GENERATED_CARDS}
     generated = [
         ("ATOMIC_SPECIES", build_atomic_species(cell, settings)),
-        ("CELL_PARAMETERS", build_cell_parameters(cell)),
+        # pw.x takes the card with ibrav = 0 only.
+        ("CELL_PARAMETERS", "" if _makov_payne_side(cell, settings) else build_cell_parameters(cell)),
         ("ATOMIC_POSITIONS", build_atomic_positions(cell, settings)),
         ("K_POINTS", build_kpoints(cell, settings)),
     ]
@@ -675,7 +727,8 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
     if abs(float(settings.get("tot_charge", 0.0) or 0.0)) > 1e-12 and cell.source == "molecule" and not isolated:
         messages.append(
             "A charged molecule in a periodic box interacts with its own images — set "
-            "assume_isolated to makov-payne (or martyna-tuckerman) to correct for it."
+            "assume_isolated to martyna-tuckerman (or makov-payne in a cubic box) to correct "
+            "for it."
         )
     if isolated in ("makov-payne", "martyna-tuckerman") and cell.source != "molecule":
         messages.append(

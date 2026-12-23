@@ -34,6 +34,7 @@ from .writer import (
     build_input,
     default_settings,
     effective_mesh,
+    occupations_in_input,
     parse_keywords,
     split_cards,
 )
@@ -165,6 +166,25 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
     if opts["wf_phonon_gamma"] or opts["wf_phonon_dispersion"]:
         if settings.get("assume_isolated", "").split()[0] not in ("none", ""):
             notes.append("ph.x does not support assume_isolated; remove it for phonons.")
+        occupations = occupations_in_input(settings)
+        if occupations != "fixed":
+            # ph.x takes any run without fixed occupations for a metal.
+            missing = ["dielectric tensor", "Born charges"]
+            if opts["wf_phonon_gamma"]:
+                missing.append("IR intensities (written as 0)")
+            if opts["wf_phonon_dispersion"]:
+                missing.append("LO-TO splitting")
+            notes.append(
+                f"With occupations = '{occupations}' ph.x treats the system as a metal. For an "
+                f"insulator or a molecule these are missing: {', '.join(missing)}. Set "
+                "occupations = fixed to get them. For a metal this is right."
+            )
+        elif opts["wf_phonon_gamma"] and looks_like_slab(cell):
+            notes.append(
+                "The Gamma phonon step of a slab is written without epsil, so it gives no Born "
+                "charges and the IR intensities are written as 0. For an insulating slab add "
+                "epsil = .true. to the phG input."
+            )
         if settings.get("vdw") in ("xdm", "ts-vdw"):
             notes.append(f"ph.x does not support vdw_corr = {settings.get('vdw')}.")
         if float(settings.get("conv_thr", 1e-8)) > PHONON_CONV_THR:
@@ -227,7 +247,7 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
         scf["conv_thr"] = min(float(settings.get("conv_thr", 1e-8)), PHONON_CONV_THR)
     pw("scf", scf, "pw.x scf: self-consistent charge density")
 
-    insulator = settings.get("occupations") == "fixed" and not looks_like_slab(cell)
+    insulator = occupations_in_input(settings) == "fixed" and not looks_like_slab(cell)
     if opts["wf_phonon_gamma"]:
         entries = [
             ("prefix", _q(prefix)),
@@ -247,7 +267,7 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
             "dynmat",
             "DYNMAT",
             _namelist("INPUT", [("fildyn", _q(f"{prefix}.dynG")), ("asr", "'crystal'")]),
-            "dynmat.x: modes and IR intensities with the acoustic sum rule",
+            f"dynmat.x: modes{' and IR intensities' if insulator else ''} with the acoustic sum rule",
         )
 
     path = None

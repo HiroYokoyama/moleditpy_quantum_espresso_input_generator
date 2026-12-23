@@ -266,8 +266,8 @@ class QeInputDialog(QDialog):
         self.isolated_combo = QComboBox()
         self.isolated_combo.addItems(writer.ASSUME_ISOLATED)
         self.isolated_combo.setToolTip(
-            "Removes the interaction between periodic images: makov-payne or "
-            "martyna-tuckerman for a molecule, 2D or esm for a slab."
+            "Removes the interaction between periodic images: martyna-tuckerman or "
+            "makov-payne (cubic box only) for a molecule, 2D or esm for a slab."
         )
         form.addRow("assume_isolated:", self.isolated_combo)
         self.nbnd_spin = QSpinBox()
