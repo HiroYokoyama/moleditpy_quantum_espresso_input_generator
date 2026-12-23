@@ -128,6 +128,14 @@ def test_load_handler_updates_settings(context):
     assert plugin.current_settings["ecutwfc"] == 45.0
 
 
+def test_project_without_the_setting_keeps_its_charge(context):
+    context.load_handlers[0]({"settings": {"tot_charge": 0.0}})
+    saved = context.save_handlers[0]()["settings"]
+    assert saved["auto_charge"] is False
+    context.load_handlers[0]({"settings": {"auto_charge": True}})
+    assert context.save_handlers[0]()["settings"]["auto_charge"] is True
+
+
 def test_load_handler_leaves_nothing_of_the_last_project(context):
     """An older project lacks keys; the last project's value must not stay for them."""
     plugin.current_settings["tot_charge"] = 2.0

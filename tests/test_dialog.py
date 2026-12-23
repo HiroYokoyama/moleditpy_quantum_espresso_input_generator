@@ -656,12 +656,31 @@ def test_the_molecule_of_a_closed_document_is_dropped(open_dialog, qapp):
 # -- charge, spin and thresholds --------------------------------------------
 
 
-def test_a_drawn_charge_or_radical_that_is_not_written_is_flagged(open_dialog):
+def test_new_inputs_take_charge_and_spin_from_the_drawing(open_dialog):
     dlg = open_dialog(_Host(_rdkit_molecule("[NH4+]")))
+    assert "tot_charge" in dlg.preview.toPlainText() and dlg.charge_spin.value() == 1.0
+    assert not dlg.nspin_check.isChecked()
+    dlg = open_dialog(_Host(_rdkit_molecule("[CH3]")))
+    assert dlg.nspin_check.isChecked() and dlg.charge_spin.value() == 0.0
+
+
+def test_a_charge_or_spin_set_by_hand_is_kept(open_dialog):
+    dlg = open_dialog(_Host(_rdkit_molecule("[NH4+]")))
+    dlg.charge_spin.setValue(0.0)
+    dlg.update_preview()
+    assert dlg.charge_spin.value() == 0.0 and not dlg.auto_charge_check.isChecked()
+    dlg = open_dialog(_Host(_rdkit_molecule("[CH3]")))
+    dlg.nspin_check.setChecked(False)
+    dlg.update_preview()
+    assert not dlg.nspin_check.isChecked()
+
+
+def test_a_drawn_charge_or_radical_that_is_not_written_is_flagged(open_dialog):
+    dlg = open_dialog(_Host(_rdkit_molecule("[NH4+]")), auto_charge=False)
     assert "has the charge +1, but tot_charge = 0" in dlg.warning_label.text()
     dlg.charge_spin.setValue(1.0)
     assert "has the charge" not in dlg.warning_label.text()
-    dlg = open_dialog(_Host(_rdkit_molecule("[CH3]")))
+    dlg = open_dialog(_Host(_rdkit_molecule("[CH3]")), auto_charge=False)
     assert "1 unpaired electron," in dlg.warning_label.text()
     dlg.auto_charge_check.setChecked(True)
     assert "unpaired" not in dlg.warning_label.text()

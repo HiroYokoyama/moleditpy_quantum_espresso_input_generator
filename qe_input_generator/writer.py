@@ -92,6 +92,7 @@ def default_settings() -> Dict:
         "pseudo_files": {},
         "nbnd": 0,
         "tot_charge": 0.0,
+        "auto_charge": True,  # charge and spin of the drawn molecule
         "slab_kpoints_c1": True,
         "functional": FUNCTIONALS[0],
         "ecutwfc": 60.0,

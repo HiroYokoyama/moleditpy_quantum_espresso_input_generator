@@ -6,7 +6,7 @@ from .writer import default_settings
 from .workflow import WORKFLOW_DEFAULTS
 
 PLUGIN_NAME = "Quantum ESPRESSO Input Generator"
-PLUGIN_VERSION = "0.17.7"
+PLUGIN_VERSION = "0.18.0"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Generate Quantum ESPRESSO pw.x inputs from the current molecule "
@@ -118,7 +118,8 @@ def initialize(context):
             # From the defaults: a key an older project lacks must not keep the value
             # of the project opened before.
             current_settings.clear()
-            current_settings.update({**get_default_settings(), **saved})
+            # Such an older project wrote the charge it shows.
+            current_settings.update({**get_default_settings(), "auto_charge": False, **saved})
             _dialog_opened = True
             dlg = context.get_window(WINDOW_ID)
             if dlg is not None:

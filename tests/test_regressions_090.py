@@ -75,7 +75,6 @@ def test_auto_charge_reads_the_boxed_molecule(dialog):
 def test_auto_charge_ignores_the_molecule_for_a_cif(dialog):
     """The open molecule's charge does not belong to a crystal read from a CIF."""
     dlg, path = dialog
-    dlg.charge_spin.setValue(0.0)
     dlg.structure_panel.source_combo.setCurrentText(SOURCE_CIF)
     dlg.structure_panel.cif_edit.setText(path)
     dlg.update_preview()
