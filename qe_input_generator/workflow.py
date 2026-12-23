@@ -7,6 +7,7 @@ script, rather than as separate jobs that would each get their own directory:
 
     [relax | vc-relax] -> scf -> [ph.x at Gamma -> dynmat.x]
                               -> [ph.x on a q grid -> q2r.x -> matdyn.x path + DOS]
+                                 (after d3hess.x when the run uses grimme-d3)
                               -> [bands -> bands.x]
                               -> [nscf -> dos.x, projwfc.x]
 
@@ -33,6 +34,7 @@ from . import kpath
 from .cell_model import Cell, looks_like_slab, translation_symmetries
 from .writer import (
     build_input,
+    d3_in_input,
     default_settings,
     effective_mesh,
     extra_keywords,
@@ -43,6 +45,7 @@ from .writer import (
     parse_keywords,
     split_cards,
     threshold,
+    typed_system,
     user_cards,
 )
 
@@ -113,6 +116,15 @@ def _without_typed_occupations(settings: Dict) -> Dict:
     pairs, _errors = parse_keywords(extra_keywords(settings, "SYSTEM"))
     kept = "\n".join(f"{key} = {value}" for key, value in pairs if key.lower() != "occupations")
     extras = {**(settings.get("extra_namelists") or {}), "SYSTEM": kept}
+    return {"extra_system": "", "extra_namelists": extras}
+
+
+def _without_threebody(settings: Dict) -> Dict:
+    """The &SYSTEM settings with the D3 three-body term off, unless it is typed."""
+    if "dftd3_threebody" in typed_system(settings):
+        return {}
+    text = f"{extra_keywords(settings, 'SYSTEM')}\ndftd3_threebody = .false.".strip()
+    extras = {**(settings.get("extra_namelists") or {}), "SYSTEM": text}
     return {"extra_system": "", "extra_namelists": extras}
 
 
@@ -203,12 +215,20 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
                 "The scf is written with a 1x1x1 automatic mesh, the same point as K_POINTS "
                 "gamma, because ph.x stops after a K_POINTS gamma run."
             )
-        if settings.get("vdw") == "grimme-d3":
-            notes.append(
-                "ph.x needs the D3 Hessian for vdw_corr = grimme-d3, which this workflow does not "
-                "make (d3hess.x, Quantum ESPRESSO 7), and version 6 stops. Use grimme-d2, or add "
-                "that step to the script."
-            )
+        if d3_in_input(settings):
+            threebody = typed_system(settings).get("dftd3_threebody", ".false.")
+            if threebody.lower().lstrip(".").startswith("t"):
+                notes.append(
+                    "d3hess.x stops with dftd3_threebody = .true.: phonons have no three-body "
+                    "term. Remove that line, and the workflow writes .false."
+                )
+            else:
+                notes.append(
+                    "Phonons with grimme-d3 need Quantum ESPRESSO 7.2 or later: d3hess.x writes "
+                    "the D3 Hessian that ph.x reads. Every pw.x step uses dftd3_threebody = "
+                    ".false., because phonons have no three-body term; do not compare its "
+                    "energies with runs that use the default (.true.)."
+                )
         if occupations != "fixed":
             # ph.x takes any run without fixed occupations for a metal.
             missing = ["dielectric tensor", "Born charges"]
@@ -263,6 +283,10 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
     outdir = str(settings.get("outdir") or "./out")
     if opts["wf_send_upf"]:
         settings["pseudo_dir"] = "./"
+    phonons = bool(opts["wf_phonon_gamma"] or opts["wf_phonon_dispersion"])
+    d3_phonons = phonons and d3_in_input(settings)
+    if d3_phonons:
+        settings.update(_without_threebody(settings))
     spin = bool(settings.get("nspin"))
     nscf_needed = bool(opts["wf_dos"] or opts["wf_pdos"])
     if nscf_needed and settings.get("kpoint_mode") == "Gamma point only":
@@ -296,7 +320,6 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
     if optimize != "None":
         pw(optimize, {"calculation": optimize}, f"pw.x {optimize}: optimise the structure")
 
-    phonons = bool(opts["wf_phonon_gamma"] or opts["wf_phonon_dispersion"])
     scf = {"calculation": "scf"}
     if phonons:
         scf["conv_thr"] = min(threshold(settings, "conv_thr", 1e-8), PHONON_CONV_THR)
@@ -304,6 +327,18 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
             # ph.x refuses the data of a K_POINTS gamma run; this is the same point.
             scf.update({"kpoint_mode": "Automatic mesh", "kmesh": [1, 1, 1], "kshift": [0, 0, 0]})
     pw("scf", scf, "pw.x scf: self-consistent charge density")
+
+    if d3_phonons:
+        entries = [("prefix", _q(prefix)), ("outdir", _q(outdir))]
+        if not opts["wf_phonon_dispersion"]:
+            # One cell instead of every replica: less memory and a much smaller file.
+            entries.append(("q_gamma", ".true."))
+        other(
+            "d3hess",
+            "D3HESS",
+            _namelist("INPUT", entries),
+            "d3hess.x: Hessian of the D3 dispersion, read by ph.x",
+        )
 
     insulator = occupations_in_input(settings) == "fixed" and not looks_like_slab(cell)
     if opts["wf_phonon_gamma"]:
@@ -530,6 +565,7 @@ def _script(settings, opts, steps: List[Step], optimize: str, nbnd_targets: List
     ]
     used = {step.program for step in steps}
     commands = {
+        "D3HESS": 'D3HESS="$MPI d3hess.x"',
         "PH": 'PH="$MPI ph.x"',
         "DYNMAT": 'DYNMAT="dynmat.x"',
         "Q2R": 'Q2R="q2r.x"',
