@@ -251,3 +251,77 @@ def test_esm_reports_a_tilted_cell(slab_cell):
     assert "tilted" not in joined(writer.validate(slab_cell, settings))
     tilted = replace(slab_cell, lattice=cm.cell_vectors((4.0, 4.0, 20.0), (80.0, 90.0, 90.0)))
     assert "tilted" in joined(writer.validate(tilted, settings))
+
+
+def test_low_ecutrho_is_called_valid_for_no_pseudopotential(bulk_cell):
+    settings = {"kmesh": [8, 8, 8], "ecutrho_auto": False, "ecutrho": 100.0}
+    [message] = [m for m in writer.validate(bulk_cell, settings) if "ecutrho" in m]
+    assert "too low for every" in message and "only valid" not in message
+
+
+def test_a_variable_cell_run_of_a_molecule_is_advised_against(molecule_cell, bulk_cell):
+    settings = {"calculation": "vc-relax", "kpoint_mode": "Gamma point only"}
+    assert "Use relax" in joined(writer.validate(molecule_cell, settings))
+    assert "Use md" in joined(writer.validate(molecule_cell, {**settings, "calculation": "vc-md"}))
+    assert "Use relax" not in joined(writer.validate(molecule_cell, {**settings, "calculation": "relax"}))
+    assert "Use relax" not in joined(writer.validate(bulk_cell, settings))
+
+
+def test_a_variable_cell_run_of_a_slab_says_that_c_is_kept(slab_cell):
+    settings = {"calculation": "vc-relax", "kmesh": [8, 8, 1]}
+    assert "only a and b are optimised" in joined(writer.validate(slab_cell, settings))
+    settings["extra_namelists"] = {"CELL": "cell_dofree = 'all'"}
+    assert "only a and b" not in joined(writer.validate(slab_cell, settings))
+
+
+def test_pw91_with_d3_is_flagged(bulk_cell):
+    settings = {"kmesh": [8, 8, 8], "vdw": "grimme-d3", "functional": "PW91"}
+    assert "no parameters for PW91" in joined(writer.validate(bulk_cell, settings))
+    typed = {**settings, "functional": "PBE", "extra_namelists": {"SYSTEM": "input_dft = 'pw91'"}}
+    assert "no parameters for PW91" in joined(writer.validate(bulk_cell, typed))
+    for other in ({"functional": "PBE"}, {"vdw": "grimme-d2"}):
+        assert "PW91" not in joined(writer.validate(bulk_cell, {**settings, **other}))
+
+
+def _crystal(lengths, angles, sites):
+    lattice = cm.cell_vectors(lengths, angles)
+    atoms = tuple(
+        cm.CellAtom(el, el, np.array(f, float), np.array(f, float) @ lattice) for el, f in sites
+    )
+    return cm.Cell("crystal", lengths, angles, lattice, atoms, source="cif")
+
+
+def test_a_primitive_cell_turned_away_from_the_axes_loses_symmetry():
+    side = 4.05 / 2**0.5
+    turned = _crystal((side,) * 3, (60.0,) * 3, [("Al", (0, 0, 0))])
+    # pw.x finds 12 operations in this cell and 48 in the standard one.
+    assert writer.symmetry_lost_by_orientation(turned) == (36, 48)
+    assert "only 12 of the 48" in joined(writer.validate(turned, {"kmesh": [8, 8, 8]}))
+    own = {"kmesh": [8, 8, 8], "extra_cards": "CELL_PARAMETERS angstrom\n 1 0 0\n 0 1 0\n 0 0 1"}
+    assert "only 12 of" not in joined(writer.validate(turned, own))
+    conventional = _crystal(
+        (4.05,) * 3,
+        (90.0,) * 3,
+        [("Al", p) for p in ((0, 0, 0), (0, 0.5, 0.5), (0.5, 0, 0.5), (0.5, 0.5, 0))],
+    )
+    assert writer.symmetry_lost_by_orientation(cm.primitive_cell(conventional)) == (0, 48)
+
+
+def test_symmetry_the_crystal_does_not_have_is_not_reported_as_lost():
+    side = 4.05 / 2**0.5
+    sites = [("Al", (0, 0, 0)), ("O", (0.13, 0.27, 0.41))]
+    assert writer.symmetry_lost_by_orientation(_crystal((side,) * 3, (60.0,) * 3, sites))[0] == 0
+
+
+@pytest.mark.parametrize(
+    "lengths, angles",
+    [
+        ((3.2, 3.2, 5.2), (90, 90, 120)),
+        ((3.2, 3.2, 5.2), (90, 90, 60)),
+        ((4.0, 5.0, 6.0), (90, 90, 90)),
+        ((5.0, 6.0, 7.0), (90, 103, 90)),
+        ((5.0, 6.0, 7.0), (80, 103, 95)),
+    ],
+)
+def test_ordinary_cells_lose_no_symmetry(lengths, angles):
+    assert writer.symmetry_lost_by_orientation(_crystal(lengths, angles, [("Mg", (0, 0, 0))]))[0] == 0
