@@ -238,6 +238,46 @@ def test_warnings_name_what_needs_checking():
     assert workflow.warnings(tri, {}) == []
 
 
+@pytest.mark.parametrize("occupations", ["smearing", "tetrahedra_opt"])
+def test_phonons_without_fixed_occupations_say_what_an_insulator_misses(occupations):
+    settings = {"occupations": occupations, "wf_phonon_gamma": True}
+    [note] = [n for n in workflow.warnings(_si(), settings) if "as a metal" in n]
+    assert occupations in note and "IR intensities" in note and "Born charges" in note
+    assert "LO-TO" not in note
+    settings = {"occupations": occupations, "wf_phonon_dispersion": True}
+    [note] = [n for n in workflow.warnings(_si(), settings) if "as a metal" in n]
+    assert "LO-TO splitting" in note and "IR intensities" not in note
+    # The choice itself is left to the user.
+    _, text = _files(settings)
+    assert f"occupations = '{occupations}'" in text["pwscf.scf.in"]
+
+
+def test_no_metal_note_with_fixed_occupations_or_without_phonons():
+    for settings in (EVERYTHING, {"wf_bands": True}, {"wf_dos": True}):
+        assert not any("as a metal" in n for n in workflow.warnings(_si(), settings))
+
+
+def test_typed_occupations_decide_about_the_dielectric_tensor():
+    typed = {"extra_namelists": {"SYSTEM": "occupations = 'fixed'"}, "wf_phonon_gamma": True}
+    assert not any("as a metal" in n for n in workflow.warnings(_si(), typed))
+    assert "epsil = .true." in _files(typed)[1]["pwscf.phG.in"]
+    typed = {
+        "occupations": "fixed",
+        "extra_namelists": {"SYSTEM": "occupations = 'smearing'\ndegauss = 0.01"},
+        "wf_phonon_gamma": True,
+    }
+    assert any("as a metal" in n for n in workflow.warnings(_si(), typed))
+    assert "epsil" not in _files(typed)[1]["pwscf.phG.in"]
+
+
+def test_an_insulating_slab_is_told_why_its_ir_is_zero():
+    slab = _cell(np.diag([2.5, 4.3, 20.0]), [("B", (0, 0, 0.5)), ("N", (0.5, 0.5, 0.5))])
+    settings = {"occupations": "fixed", "wf_phonon_gamma": True}
+    assert any("without epsil" in n for n in workflow.warnings(slab, settings))
+    assert "epsil" not in _files(settings, slab)[1]["pwscf.phG.in"]
+    assert not any("without epsil" in n for n in workflow.warnings(_si(), settings))
+
+
 def test_script_lists_and_runs_each_step():
     files, text = _files(EVERYTHING)
     script = text["run_si.sh"]

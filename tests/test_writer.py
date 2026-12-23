@@ -1,7 +1,9 @@
 import os
 import re
 import sys
+from dataclasses import replace
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -343,8 +345,94 @@ def test_assume_isolated_is_absent_by_default(water_cell):
 
 
 def test_assume_isolated_is_written_when_chosen(water_cell):
-    text = writer.build_input(water_cell, {"assume_isolated": "makov-payne"})
-    assert namelist(text, "SYSTEM")["assume_isolated"] == "'makov-payne'"
+    text = writer.build_input(water_cell, {"assume_isolated": "martyna-tuckerman"})
+    assert namelist(text, "SYSTEM")["assume_isolated"] == "'martyna-tuckerman'"
+
+
+MAKOV_PAYNE = {"assume_isolated": "makov-payne"}
+
+
+@pytest.fixture
+def water_cube():
+    return cm.cell_from_molecule(
+        ["O", "H", "H"],
+        [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.3]],
+        padding=5.0,
+        cubic=True,
+    )
+
+
+def _written_positions(text, side):
+    """Cartesian positions (Angstrom) pw.x builds from the card with ibrav = 1."""
+    header, rows = card(text, "ATOMIC_POSITIONS")
+    scale = side if "crystal" in header else 1.0
+    return np.array([[float(v) * scale for v in row.split()[1:4]] for row in rows])
+
+
+@pytest.mark.parametrize("units", writer.POSITION_UNITS)
+@pytest.mark.parametrize(
+    "extra",
+    [MAKOV_PAYNE, {"extra_namelists": {"SYSTEM": "assume_isolated = 'mp'"}}],
+)
+def test_makov_payne_writes_the_cube_as_ibrav_1(water_cube, units, extra):
+    """pw.x: 'Makov-Payne correction defined only for cubic lattices' with ibrav = 0."""
+    text = writer.build_input(water_cube, {**extra, "position_units": units})
+    entries = namelist(text, "SYSTEM")
+    side = water_cube.lengths[0]
+    assert entries["ibrav"] == "1"
+    assert float(entries["celldm(1)"]) * 0.529177210903 == pytest.approx(side)
+    assert "CELL_PARAMETERS" not in text
+    atoms, _ = writer.sorted_by_species(water_cube)
+    assert _written_positions(text, side) == pytest.approx(
+        np.array([atom.cart for atom in atoms]), abs=1e-8
+    )
+
+
+@pytest.mark.parametrize("units", writer.POSITION_UNITS)
+def test_makov_payne_turns_the_atoms_with_the_cube(water_cube, units):
+    c, s = np.cos(0.4), np.sin(0.4)
+    turn = np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]) @ np.array(
+        [[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]]
+    )
+    turned = replace(
+        water_cube,
+        lattice=water_cube.lattice @ turn,
+        atoms=tuple(replace(atom, cart=atom.cart @ turn) for atom in water_cube.atoms),
+    )
+    settings = {**MAKOV_PAYNE, "position_units": units}
+    side = water_cube.lengths[0]
+    assert _written_positions(writer.build_input(turned, settings), side) == pytest.approx(
+        _written_positions(writer.build_input(water_cube, settings), side), abs=1e-8
+    )
+
+
+def test_makov_payne_is_refused_where_pw_x_would_stop(water_cell, water_cube):
+    with pytest.raises(ValueError, match="needs a cubic cell"):
+        writer.build_input(water_cell, MAKOV_PAYNE)
+    with pytest.raises(ValueError, match="stays cubic"):
+        writer.build_input(water_cube, {**MAKOV_PAYNE, "calculation": "vc-relax"})
+    with pytest.raises(ValueError, match="Remove the card"):
+        writer.build_input(
+            water_cube, {**MAKOV_PAYNE, "extra_cards": "CELL_PARAMETERS angstrom\n9 0 0\n0 9 0\n0 0 9"}
+        )
+
+
+@pytest.mark.parametrize("typed", ["ibrav = 1\nA = 12.0", "celldm(1) = 20.0", "ibrav = 0"])
+def test_makov_payne_refuses_a_typed_lattice(water_cube, typed):
+    """pw.x stops on each: ibrav = 0, or another ibrav beside CELL_PARAMETERS."""
+    settings = {**MAKOV_PAYNE, "extra_namelists": {"SYSTEM": typed}}
+    with pytest.raises(ValueError, match="from Additional &SYSTEM"):
+        writer.build_input(water_cube, settings)
+    # Without makov-payne typed keywords are written as before.
+    settings["assume_isolated"] = "martyna-tuckerman"
+    assert "CELL_PARAMETERS" in writer.build_input(water_cube, settings)
+
+
+def test_a_cubic_box_keeps_ibrav_0_without_makov_payne(water_cube):
+    for choice in ("martyna-tuckerman", writer.ASSUME_ISOLATED[0]):
+        text = writer.build_input(water_cube, {"assume_isolated": choice})
+        assert namelist(text, "SYSTEM")["ibrav"] == "0"
+        assert "CELL_PARAMETERS angstrom" in text
 
 
 def test_assume_isolated_keyword_maps_the_none_label():
