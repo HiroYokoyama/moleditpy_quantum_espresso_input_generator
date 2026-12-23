@@ -6,7 +6,7 @@ from .writer import default_settings
 from .workflow import WORKFLOW_DEFAULTS
 
 PLUGIN_NAME = "Quantum ESPRESSO Input Generator"
-PLUGIN_VERSION = "0.17.6"
+PLUGIN_VERSION = "0.17.7"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Generate Quantum ESPRESSO pw.x inputs from the current molecule "
@@ -139,6 +139,7 @@ def initialize(context):
             # The molecule belonged to the document that was closed.
             try:
                 dlg.forget_molecule()
+                dlg.note_kept_settings()
             except Exception as exc:  # pragma: no cover - host API guard
                 logging.warning("%s: could not reset the dialog: %s", PLUGIN_NAME, exc)
             return

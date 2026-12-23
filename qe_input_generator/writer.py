@@ -10,6 +10,7 @@ import numpy as np
 from .cell_model import (
     Cell,
     kpoint_mesh_from_density,
+    lll_reduce,
     looks_like_slab,
     sorted_by_species,
     structure_warnings,
@@ -304,7 +305,7 @@ def assume_isolated_keyword(settings: Dict) -> str:
     return choice
 
 
-def _typed_system(settings: Dict) -> Dict[str, str]:
+def typed_system(settings: Dict) -> Dict[str, str]:
     """The keywords typed for &SYSTEM, without the quotes around their values."""
     return {
         _key_name(key): value.strip("'\" ")
@@ -314,20 +315,37 @@ def _typed_system(settings: Dict) -> Dict[str, str]:
 
 def occupations_in_input(settings: Dict) -> str:
     """The occupations pw.x reads; a typed keyword replaces the choice in the dialog."""
-    return _typed_system(settings).get("occupations", settings.get("occupations", "smearing"))
+    return typed_system(settings).get("occupations", settings.get("occupations", "smearing"))
 
 
-def _isolated_in_input(settings: Dict) -> Tuple[str, str]:
+def isolated_in_input(settings: Dict) -> Tuple[str, str]:
     """(assume_isolated, esm_bc) as pw.x reads them, typed keywords included."""
-    typed = _typed_system(settings)
+    typed = typed_system(settings)
     isolated = typed.get("assume_isolated", assume_isolated_keyword(settings))
     # pw.x's own default, 'pbc', is a periodic calculation without ESM.
     return isolated, typed.get("esm_bc", "bc1") if isolated == "esm" else ""
 
 
+def is_noncollinear(settings: Dict) -> bool:
+    """True when noncolin is typed in &SYSTEM; each band then holds one electron."""
+    return typed_system(settings).get("noncolin", "").lower().lstrip(".").startswith("t")
+
+
+def threshold(settings: Dict, key: str, default: float) -> float:
+    """A convergence threshold; ValueError for text that is not a usable number."""
+    value = settings.get(key, default)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = float("nan")
+    if not 0.0 <= number < float("inf"):
+        raise ValueError(f"{key} = '{value}' is not a number pw.x can use. Write it like 1e-8.")
+    return number
+
+
 def _esm_shift(cell: Cell, settings: Dict) -> float:
     """Fraction of c that brings the slab's middle to z = 0, where ESM expects it."""
-    if _isolated_in_input(settings)[1] in ("", "pbc"):
+    if isolated_in_input(settings)[1] in ("", "pbc"):
         return 0.0
     heights = sorted(float(atom.fract[2]) % 1.0 for atom in cell.atoms)
     gaps = [upper - lower for lower, upper in zip(heights, heights[1:] + [heights[0] + 1.0])]
@@ -344,11 +362,11 @@ def _makov_payne_side(cell: Cell, settings: Dict) -> float:
     even when CELL_PARAMETERS describe a cube. Raises ValueError where the
     structure cannot be written that way.
     """
-    if _isolated_in_input(settings)[0] not in ("makov-payne", "m-p", "mp"):
+    if isolated_in_input(settings)[0] not in ("makov-payne", "m-p", "mp"):
         return 0.0
     typed = [
         key
-        for key in _typed_system(settings)
+        for key in typed_system(settings)
         if key in ("ibrav", "a", "b", "c", "cosab", "cosac", "cosbc") or key.startswith("celldm")
     ]
     if typed:
@@ -406,8 +424,8 @@ def build_control(settings: Dict) -> str:
     ]
     if _needs_ions(calculation):
         entries.append(("nstep", int(settings.get("nstep", 100))))
-        entries.append(("etot_conv_thr", float(settings.get("etot_conv_thr", 1e-5))))
-        entries.append(("forc_conv_thr", float(settings.get("forc_conv_thr", 1e-4))))
+        entries.append(("etot_conv_thr", threshold(settings, "etot_conv_thr", 1e-5)))
+        entries.append(("forc_conv_thr", threshold(settings, "forc_conv_thr", 1e-4)))
     if calculation in ("md", "vc-md"):
         entries.append(("dt", float(settings.get("dt", 20.0))))
     return _namelist("CONTROL", entries, extra_keywords(settings, "CONTROL"))
@@ -448,7 +466,7 @@ def build_system(cell: Cell, settings: Dict) -> str:
     isolated = assume_isolated_keyword(settings)
     if isolated:
         entries.append(("assume_isolated", isolated))
-    if _isolated_in_input(settings)[1]:
+    if isolated_in_input(settings)[1]:
         entries.append(("esm_bc", "bc1"))
 
     nbnd = int(settings.get("nbnd", 0) or 0)
@@ -476,7 +494,7 @@ def build_electrons(settings: Dict) -> str:
     return _namelist(
         "ELECTRONS",
         [
-            ("conv_thr", float(settings.get("conv_thr", 1e-8))),
+            ("conv_thr", threshold(settings, "conv_thr", 1e-8)),
             ("mixing_beta", float(settings.get("mixing_beta", 0.7))),
             ("electron_maxstep", int(settings.get("electron_maxstep", 200))),
             ("diagonalization", settings.get("diagonalization", "david")),
@@ -502,7 +520,12 @@ def build_ions(settings: Dict) -> str:
     return _namelist("IONS", entries, extra_keywords(settings, "IONS"))
 
 
-def build_cell_namelist(settings: Dict) -> str:
+def _keeps_c(cell: Cell, settings: Dict) -> bool:
+    """True where a variable cell must not change c: it would close the vacuum."""
+    return looks_like_slab(cell) or isolated_in_input(settings)[0] in ("esm", "2D")
+
+
+def build_cell_namelist(cell: Cell, settings: Dict) -> str:
     if not _needs_cell(settings.get("calculation", "scf")):
         return ""
     return _namelist(
@@ -512,8 +535,7 @@ def build_cell_namelist(settings: Dict) -> str:
             ("press", float(settings.get("press", 0.0))),
             ("press_conv_thr", 0.5),
         ]
-        # Both need c to stay as it is.
-        + ([("cell_dofree", "2Dxy")] if _isolated_in_input(settings)[0] in ("esm", "2D") else []),
+        + ([("cell_dofree", "2Dxy")] if _keeps_c(cell, settings) else []),
         extra_keywords(settings, "CELL"),
     )
 
@@ -619,7 +641,7 @@ def build_input(cell: Cell, settings: Optional[Dict] = None) -> str:
         build_system(cell, settings),
         build_electrons(settings),
         build_ions(settings),
-        build_cell_namelist(settings),
+        build_cell_namelist(cell, settings),
     ]
     blocks += [replaced.get(name, block) for name, block in generated]
     blocks += [block for name, block in cards if name not in GENERATED_CARDS]
@@ -675,8 +697,8 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
     ecutrho = ecutwfc * 8.0 if settings.get("ecutrho_auto", True) else float(settings.get("ecutrho", 480.0))
     if ecutrho < 4.0 * ecutwfc - 1e-9:
         messages.append(
-            f"ecutrho ({ecutrho:g}) is below 4x ecutwfc — that is only valid for norm-conserving "
-            "pseudopotentials; ultrasoft and PAW sets need 8-12x."
+            f"ecutrho ({ecutrho:g}) is below 4x ecutwfc, which is too low for every "
+            "pseudopotential: norm-conserving sets need 4x, ultrasoft and PAW sets 8-12x."
         )
     if ecutwfc < 25.0:
         messages.append(f"ecutwfc = {ecutwfc:g} Ry is low for most pseudopotentials; converge it first.")
@@ -700,6 +722,18 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
             "Variable-cell runs suffer Pulay stress — raise ecutwfc (and re-run at the final "
             "cell) before trusting the optimised volume."
         )
+    if _needs_cell(calculation) and cell.source == "molecule":
+        messages.append(
+            f"A {calculation} run of a molecule in a box shrinks the vacuum around it. Use "
+            f"{'relax' if calculation == 'vc-relax' else 'md'}, which keeps the box."
+        )
+    elif _needs_cell(calculation) and _keeps_c(cell, settings):
+        typed = {_key_name(key) for key, _ in parse_keywords(extra_keywords(settings, "CELL"))[0]}
+        if "cell_dofree" not in typed:
+            messages.append(
+                "The cell has vacuum along c, so only a and b are optimised (cell_dofree = "
+                "'2Dxy'). For another choice type cell_dofree in Additional &CELL."
+            )
 
     if settings.get("occupations") == "fixed" and looks_like_slab(cell):
         messages.append(
@@ -733,6 +767,13 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
             "unrecognised-functional error."
         )
 
+    functional = typed_system(settings).get("input_dft", settings.get("functional", ""))
+    if str(functional).upper() == "PW91" and settings.get("vdw") == "grimme-d3":
+        messages.append(
+            "grimme-d3 has no parameters for PW91 and pw.x stops. Use another functional or "
+            "vdw_corr = grimme-d2."
+        )
+
     isolated = assume_isolated_keyword(settings)
     if abs(float(settings.get("tot_charge", 0.0) or 0.0)) > 1e-12 and cell.source == "molecule" and not isolated:
         messages.append(
@@ -756,7 +797,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
             "does not look like one."
         )
 
-    boundary = _isolated_in_input(settings)[1]
+    boundary = isolated_in_input(settings)[1]
     if boundary == "pbc":
         messages.append(
             "esm_bc = 'pbc' is a regular periodic calculation: assume_isolated = 'esm' then has "
@@ -775,6 +816,15 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
                 "assume_isolated = 'esm' requires."
             )
 
+    lost, total = symmetry_lost_by_orientation(cell)
+    if lost and "CELL_PARAMETERS" not in user_cards(settings):
+        messages.append(
+            f"pw.x can find only {total - lost} of the {total} rotations of this crystal, because "
+            "of how the cell is turned in space: more k-points are calculated and symmetry labels "
+            "belong to a smaller group, the energy is the same. To avoid it, start from the "
+            "conventional cell and tick 'Reduce to the primitive cell' on the Structure tab."
+        )
+
     missing = missing_pseudos(cell, settings)
     if missing:
         messages.append(
@@ -783,6 +833,63 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
         )
 
     return messages
+
+
+def _is_pw_rotation(rotation: np.ndarray) -> bool:
+    """True for one of the 32 rotations (times inversion) pw.x tries with ibrav = 0.
+
+    They are those of a cube along x, y, z and of a hexagon around z with an edge along x.
+    """
+    size = np.abs(rotation)
+    if np.all((size < 1e-3) | (np.abs(size - 1.0) < 1e-3)):
+        return True
+    return abs(size[2, 2] - 1.0) < 1e-3 and abs(size[0, 0] - 0.5) < 1e-3
+
+
+def symmetry_lost_by_orientation(cell: Cell) -> Tuple[int, int]:
+    """(rotations of the crystal pw.x cannot find, all its rotations)."""
+    if len(cell.atoms) > 100:
+        return 0, 0  # not worth the time on every edit
+    lattice, _ = lll_reduce(np.asarray(cell.lattice, dtype=float))
+    steps = np.array(list(np.ndindex(3, 3, 3)), dtype=float) - 1.0
+    vectors = steps @ lattice
+    lengths = np.linalg.norm(vectors, axis=1)
+    metric = lattice @ lattice.T
+    images = [vectors[np.abs(lengths - np.sqrt(metric[i, i])) < 1e-3] for i in range(3)]
+    rotations = []
+    inverse = np.linalg.inv(lattice)
+    for first in images[0]:
+        for second in images[1][np.abs(images[1] @ first - metric[0, 1]) < 1e-2]:
+            close = np.abs(images[2] @ first - metric[0, 2]) < 1e-2
+            close &= np.abs(images[2] @ second - metric[1, 2]) < 1e-2
+            rotations += [inverse @ np.array([first, second, third]) for third in images[2][close]]
+    lost = [rotation for rotation in rotations if not _is_pw_rotation(rotation)]
+    if not lost:
+        return 0, len(rotations)
+
+    groups: Dict[str, List[np.ndarray]] = {}
+    for atom in cell.atoms:
+        groups.setdefault(atom.element, []).append(np.asarray(atom.cart, dtype=float))
+    sites = [np.array(group) for group in sorted(groups.values(), key=len)]
+
+    def maps_crystal(rotation: np.ndarray) -> bool:
+        for target in sites[0]:
+            shift = target - sites[0][0] @ rotation
+            for group in sites:
+                delta = (group @ rotation + shift)[:, None, :] - group[None, :, :]
+                fract = delta @ inverse
+                rest = np.linalg.norm((fract - np.round(fract)) @ lattice, axis=2)
+                if not (rest < 1e-2).any(axis=1).all():
+                    break
+            else:
+                return True
+        return False
+
+    missing = sum(maps_crystal(rotation) for rotation in lost)
+    if not missing:
+        return 0, len(rotations)
+    found = sum(maps_crystal(rotation) for rotation in rotations if _is_pw_rotation(rotation))
+    return missing, missing + found
 
 
 def extra_input_warnings(settings: Dict) -> List[str]:

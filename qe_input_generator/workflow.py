@@ -25,18 +25,25 @@ Result Analyzer looks for beside an output.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from . import kpath
-from .cell_model import Cell, looks_like_slab
+from .cell_model import Cell, looks_like_slab, translation_symmetries
 from .writer import (
     build_input,
     default_settings,
     effective_mesh,
+    extra_keywords,
+    is_noncollinear,
+    isolated_in_input,
+    missing_pseudos,
     occupations_in_input,
     parse_keywords,
     split_cards,
+    threshold,
+    user_cards,
 )
 
 OPTIMIZE_CHOICES = ("None", "relax", "vc-relax")
@@ -101,6 +108,14 @@ def _prefix(settings: Optional[Dict]) -> str:
     return str((settings or {}).get("prefix") or "pwscf").strip() or "pwscf"
 
 
+def _without_typed_occupations(settings: Dict) -> Dict:
+    """The &SYSTEM settings for a step that sets its own occupations."""
+    pairs, _errors = parse_keywords(extra_keywords(settings, "SYSTEM"))
+    kept = "\n".join(f"{key} = {value}" for key, value in pairs if key.lower() != "occupations")
+    extras = {**(settings.get("extra_namelists") or {}), "SYSTEM": kept}
+    return {"extra_system": "", "extra_namelists": extras}
+
+
 def _q(text: str) -> str:
     return "'" + str(text).replace("'", "") + "'"
 
@@ -157,16 +172,43 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
                 f"{path.text(ascii=True)} through the zone-face centres is written. Edit it in the "
                 "bands input if needed."
             )
-        elif path.lattice == "simple cubic" and len(cell.atoms) > 2:
+        repeats = len(translation_symmetries(cell)) + 1
+        if repeats > 1:
             notes.append(
-                "This cubic cell is written with the simple-cubic path. For an fcc or bcc "
-                "crystal, tick 'Reduce to the primitive cell' on the Structure tab to get "
-                "the textbook path and unfolded bands."
+                f"This cell holds {repeats} primitive cells (a centred or repeated cell), so the "
+                f"bands come out folded and the {path.lattice} path and labels are not those of "
+                "the crystal. Tick 'Reduce to the primitive cell' on the Structure tab for the "
+                "textbook path and unfolded bands."
             )
     if opts["wf_phonon_gamma"] or opts["wf_phonon_dispersion"]:
-        if settings.get("assume_isolated", "").split()[0] not in ("none", ""):
-            notes.append("ph.x does not support assume_isolated; remove it for phonons.")
+        isolated = isolated_in_input(settings)[0]
+        if isolated not in ("", "none", "2D"):
+            notes.append(
+                f"ph.x does not support assume_isolated = '{isolated}', only '2D' (for a slab). "
+                "Remove it for phonons."
+            )
         occupations = occupations_in_input(settings)
+        if occupations == "tetrahedra":
+            notes.append(
+                "ph.x stops with occupations = 'tetrahedra'. Use tetrahedra_opt, smearing or fixed."
+            )
+        if "K_POINTS" in user_cards(settings):
+            if user_cards(settings)["K_POINTS"].lower().split()[1:2] == ["gamma"]:
+                notes.append(
+                    "ph.x stops after an scf with K_POINTS gamma. Remove that card; the "
+                    "1x1x1 mesh is the same point."
+                )
+        elif settings.get("kpoint_mode") == "Gamma point only":
+            notes.append(
+                "The scf is written with a 1x1x1 automatic mesh, the same point as K_POINTS "
+                "gamma, because ph.x stops after a K_POINTS gamma run."
+            )
+        if settings.get("vdw") == "grimme-d3":
+            notes.append(
+                "ph.x needs the D3 Hessian for vdw_corr = grimme-d3, which this workflow does not "
+                "make (d3hess.x, Quantum ESPRESSO 7), and version 6 stops. Use grimme-d2, or add "
+                "that step to the script."
+            )
         if occupations != "fixed":
             # ph.x takes any run without fixed occupations for a metal.
             missing = ["dielectric tensor", "Born charges"]
@@ -187,7 +229,7 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
             )
         if settings.get("vdw") in ("xdm", "ts-vdw"):
             notes.append(f"ph.x does not support vdw_corr = {settings.get('vdw')}.")
-        if float(settings.get("conv_thr", 1e-8)) > PHONON_CONV_THR:
+        if threshold(settings, "conv_thr", 1e-8) > PHONON_CONV_THR:
             notes.append(
                 f"Phonons need a tight scf: the workflow's scf uses conv_thr = {PHONON_CONV_THR:g}."
             )
@@ -197,6 +239,14 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
             "pw.x input when the script runs; k paths and meshes keep the starting cell's "
             "crystal coordinates."
         )
+    if opts["wf_send_upf"]:
+        missing = missing_pseudos(cell, {**settings, "pseudo_files": settings.get("pseudo_files") or {"": ""}})
+        if missing:
+            notes.append(
+                "pseudo_dir = './' is written, but no UPF file is chosen for "
+                f"{', '.join(missing)}, so none is copied. Press Scan on the Control tab, or put "
+                "the files beside the inputs yourself."
+            )
     return notes
 
 
@@ -205,6 +255,11 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
     settings = {**default_settings(), **(settings or {})}
     opts = options(settings)
     prefix = _prefix(settings)
+    if not re.fullmatch(r"[\w.+=@][\w.+=@,-]*", prefix):
+        raise ValueError(
+            f"The prefix '{prefix}' names every file of the run script. Use only letters, digits "
+            "and . _ - + (no spaces, quotes, brackets or slashes)."
+        )
     outdir = str(settings.get("outdir") or "./out")
     if opts["wf_send_upf"]:
         settings["pseudo_dir"] = "./"
@@ -244,7 +299,10 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
     phonons = bool(opts["wf_phonon_gamma"] or opts["wf_phonon_dispersion"])
     scf = {"calculation": "scf"}
     if phonons:
-        scf["conv_thr"] = min(float(settings.get("conv_thr", 1e-8)), PHONON_CONV_THR)
+        scf["conv_thr"] = min(threshold(settings, "conv_thr", 1e-8), PHONON_CONV_THR)
+        if settings.get("kpoint_mode") == "Gamma point only":
+            # ph.x refuses the data of a K_POINTS gamma run; this is the same point.
+            scf.update({"kpoint_mode": "Automatic mesh", "kmesh": [1, 1, 1], "kshift": [0, 0, 0]})
     pw("scf", scf, "pw.x scf: self-consistent charge density")
 
     insulator = occupations_in_input(settings) == "fixed" and not looks_like_slab(cell)
@@ -277,6 +335,8 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
 
     if opts["wf_phonon_dispersion"]:
         qmesh = [max(1, int(v)) for v in (opts["wf_qmesh"] or [4, 4, 4])][:3]
+        # The Coulomb cutoff of the scf has to be used for the LO-TO term as well.
+        two_d = [("loto_2d", ".true.")] if isolated_in_input(settings)[0] == "2D" else []
         while len(qmesh) < 3:
             qmesh.append(1)
         if looks_like_slab(cell):
@@ -305,7 +365,7 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
             "Q2R",
             _namelist(
                 "INPUT",
-                [("fildyn", _q(f"{prefix}.dyn")), ("zasr", "'crystal'"), ("flfrc", _q(f"{prefix}.fc"))],
+                [("fildyn", _q(f"{prefix}.dyn")), ("zasr", "'crystal'"), ("flfrc", _q(f"{prefix}.fc"))] + two_d,
             ),
             "q2r.x: real-space force constants",
         )
@@ -321,7 +381,8 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
                     ("flvec", _q(f"{prefix}.modes")),
                     ("q_in_band_form", ".true."),
                     ("q_in_cryst_coord", ".true."),
-                ],
+                ]
+                + two_d,
             )
             + "\n"
             + kpath.qpoint_list(cell, path, points),
@@ -343,7 +404,8 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
                     ("fldos", _q(f"{prefix}.phdos")),
                     ("flfrq", "' '"),
                     ("flvec", "' '"),
-                ],
+                ]
+                + two_d,
             ),
             "matdyn.x: phonon DOS",
         )
@@ -351,9 +413,13 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
     if opts["wf_bands"]:
         card = kpath.kpoints_card(cell, path, points)
         cards = "\n\n".join(block for block in (base_cards, card) if block)
+        overrides = {**quiet, "calculation": "bands", "extra_cards": cards}
+        if occupations_in_input(settings).startswith("tetrahedra"):
+            # They need a uniform mesh. A bands run fills no states, so any other will do.
+            overrides.update(_without_typed_occupations(settings), occupations="smearing")
         pw(
             "bands",
-            {**quiet, "calculation": "bands", "extra_cards": cards},
+            overrides,
             f"pw.x bands: eigenvalues along {path.text(ascii=True)}",
             needs_nbnd=True,
         )
@@ -381,6 +447,8 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
         shift = [int(v) for v in settings.get("kshift", [0, 0, 0])]
         if settings.get("kpoint_mode") == "Automatic (spacing)":
             shift = [0, 0, 0]
+        elif looks_like_slab(cell) and settings.get("slab_kpoints_c1", True):
+            shift[2] = 0
         pw(
             "nscf",
             {
@@ -449,7 +517,10 @@ def _script(settings, opts, steps: List[Step], optimize: str, nbnd_targets: List
     lines += [
         "",
         "set -eu",
-        'cd "$(dirname "$0")"',
+        "# A batch system may run a copy of this script kept somewhere else.",
+        'DIR="$(dirname "$0")"',
+        f'[ -f "$DIR/{steps[0].input}" ] || DIR="${{SLURM_SUBMIT_DIR:-${{PBS_O_WORKDIR:-$DIR}}}}"',
+        'cd "$DIR"',
         "",
         f"# MPI processes: NP if set, else the scheduler's task count, else {np_default}.",
         f"NP=${{NP:-${{SLURM_NTASKS:-${{PBS_NP:-{np_default}}}}}}}",
@@ -512,13 +583,14 @@ def _script(settings, opts, steps: List[Step], optimize: str, nbnd_targets: List
             "}",
         ]
     if nbnd_targets:
+        occupied = "int(n + 0.5)" if is_noncollinear(settings) else "int((n + 1) / 2)"
         lines += [
             "",
             "# Bands for the bands and nscf runs: the occupied ones plus half again",
             "# (at least 8 more), from the electron count the scf output reports.",
             "count_bands() {",
             "    awk '/number of electrons/ && !n { for (i = 1; i <= NF; i++) if ($i == \"=\") { n = $(i + 1) + 0; break } }",
-            "         END { occ = int((n + 1) / 2); extra = int(occ / 2); if (extra < 8) extra = 8; print occ + extra }' \"$1\"",
+            f"         END {{ occ = {occupied}; extra = int(occ / 2); if (extra < 8) extra = 8; print occ + extra }}' \"$1\"",
             "}",
         ]
     lines += ["", 'echo "Workflow started on $(hostname), $NP MPI processes"']

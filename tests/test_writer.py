@@ -558,4 +558,19 @@ def test_positions_stay_without_esm():
 def test_a_variable_cell_run_keeps_c_with_esm():
     text = writer.build_input(_slab(), {**ESM, "calculation": "vc-relax"})
     assert namelist(text, "CELL")["cell_dofree"] == "'2Dxy'"
-    assert "cell_dofree" not in writer.build_input(_slab(), {"calculation": "vc-relax"})
+
+
+@pytest.mark.parametrize("calculation", ["vc-relax", "vc-md"])
+def test_a_variable_cell_run_keeps_the_vacuum_of_every_slab(calculation, water_cell):
+    settings = {"calculation": calculation}
+    assert namelist(writer.build_input(_slab(), settings), "CELL")["cell_dofree"] == "'2Dxy'"
+    assert "cell_dofree" not in writer.build_input(water_cell, settings)
+    typed = {**settings, "extra_namelists": {"CELL": "cell_dofree = 'all'"}}
+    assert namelist(writer.build_input(_slab(), typed), "CELL")["cell_dofree"] == "'all'"
+
+
+@pytest.mark.parametrize("value", ["1,0e-12", "1e-12 Ry", "", "nan", -1e-8])
+@pytest.mark.parametrize("key", ["conv_thr", "etot_conv_thr", "forc_conv_thr"])
+def test_an_unreadable_threshold_is_refused(water_cell, key, value):
+    with pytest.raises(ValueError, match=f"^{key} = "):
+        writer.build_input(water_cell, {"calculation": "relax", key: value})

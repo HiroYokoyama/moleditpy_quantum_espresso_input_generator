@@ -165,3 +165,44 @@ def test_initialize_wires_the_export_action(clean_plugin):
     callback()
     assert plugin.WINDOW_ID in context.windows
     _close(context)
+
+
+# -- another document while the dialog is open ------------------------------
+
+
+def _open_with(context):
+    plugin.initialize(context)
+    plugin._open_dialog(None)
+    return context.windows[plugin.WINDOW_ID]
+
+
+def test_settings_kept_for_a_new_document_are_announced(clean_plugin):
+    molecule = _FakeMol(["O"], [[0.0, 0.0, 0.0]])
+    context = _LifecycleContext(main_window=_HostWindow(), molecule=molecule)
+    dialog = _open_with(context)
+    dialog.prefix_edit.setText("old_job")
+    assert "kept from the project" not in dialog.warning_label.text()
+    context.reset_handlers[0]()
+    dialog.update_preview()
+    assert dialog.prefix_edit.text() == "old_job"
+    assert "kept from the project" in dialog.warning_label.text()
+    dialog.warning_label.linkActivated.emit("defaults")
+    assert dialog.prefix_edit.text() == "pwscf"
+    assert "kept from the project" not in dialog.warning_label.text()
+    _close(context)
+
+
+def test_settings_loaded_with_the_document_or_left_alone_need_no_note(clean_plugin):
+    molecule = _FakeMol(["O"], [[0.0, 0.0, 0.0]])
+    context = _LifecycleContext(main_window=_HostWindow(), molecule=molecule)
+    plugin.current_settings.clear()
+    plugin.current_settings.update(plugin.get_default_settings())
+    dialog = _open_with(context)
+    context.reset_handlers[0]()
+    dialog.update_preview()
+    assert "kept from the project" not in dialog.warning_label.text()
+    dialog.prefix_edit.setText("old_job")
+    context.reset_handlers[0]()
+    context.load_handlers[0]({"settings": {"prefix": "new_job"}})
+    assert "kept from the project" not in dialog.warning_label.text()
+    _close(context)

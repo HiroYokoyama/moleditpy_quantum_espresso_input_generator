@@ -370,3 +370,147 @@ def test_the_script_stops_at_the_first_failure(tmp_path):
     assert result.returncode == 1
     assert "Stopped" in result.stderr and "si.scf.in" in result.stderr
     assert not (work / "si.phG.out").exists()
+
+
+def test_the_script_finds_its_folder_when_a_batch_system_runs_a_copy(tmp_path):
+    bash = _bash()
+    work, spool = tmp_path / "job", tmp_path / "spool"
+    work.mkdir()
+    spool.mkdir()
+    files = workflow.build_workflow(_si(), {"prefix": "si", "wf_bands": True})
+    script = files[0].content
+    head = script[: script.index("# MPI processes")] + "cat marker\n"
+    (spool / "slurm_script").write_text(head, encoding="utf-8", newline="\n")
+    (work / "run_si.sh").write_text(head, encoding="utf-8", newline="\n")
+    for folder in (work, spool):
+        (folder / "marker").write_text(folder.name, encoding="utf-8")
+    (work / "si.scf.in").write_text("", encoding="utf-8")
+
+    def run(folder, name, submit_dir):
+        env = {**os.environ, "SLURM_SUBMIT_DIR": submit_dir.as_posix()}
+        return subprocess.run(
+            [bash, name], cwd=folder, env=env, capture_output=True, text=True, timeout=60, check=False
+        ).stdout
+
+    assert run(spool, "slurm_script", work) == "job"  # sbatch run_si.sh
+    assert run(work, "run_si.sh", spool) == "job"  # bash run_si.sh inside another job
+
+
+@pytest.mark.parametrize("typed, bands", [("", 18), ("noncolin = .true.", 30), ("noncolin = .false.", 18)])
+def test_bands_are_counted_with_one_electron_each_for_noncollinear_runs(tmp_path, typed, bands):
+    settings = {"wf_bands": True, "extra_namelists": {"SYSTEM": typed}}
+    script = workflow.build_workflow(_si(), settings)[0].content
+    start = script.index("count_bands() {")
+    body = script[start : script.index("\n}", start) + 2]
+    (tmp_path / "out").write_text("     number of electrons       =        20.00\n", encoding="utf-8")
+    result = subprocess.run(
+        [_bash(), "-c", body + "\ncount_bands out"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert int(result.stdout) == bands
+
+
+@pytest.mark.parametrize("prefix", ["Si bulk", "Si(111)", "it's", "runs/si", "a;b", "$x", "-si"])
+def test_a_prefix_the_script_cannot_use_is_refused(prefix):
+    with pytest.raises(ValueError, match="prefix"):
+        workflow.build_workflow(_si(), {"prefix": prefix, "wf_bands": True})
+    assert workflow.build_workflow(_si(), {"prefix": "Si_111.v2-a+b", "wf_bands": True})
+
+
+# -- steps that do not fit the settings of the scf --------------------------
+
+
+def test_phonons_are_not_started_from_a_gamma_only_scf():
+    settings = {"kpoint_mode": "Gamma point only", "wf_phonon_gamma": True, "wf_optimize": "relax"}
+    _, text = _files(settings)
+    assert "K_POINTS automatic\n1 1 1 0 0 0" in text["pwscf.scf.in"]
+    assert "K_POINTS gamma" in text["pwscf.relax.in"]
+    assert any("1x1x1" in n for n in workflow.warnings(_si(), settings))
+    _, text = _files({**settings, "wf_phonon_gamma": False})
+    assert "K_POINTS gamma" in text["pwscf.scf.in"]
+    typed = {"wf_phonon_gamma": True, "extra_cards": "K_POINTS gamma"}
+    assert any("Remove that card" in n for n in workflow.warnings(_si(), typed))
+
+
+def test_phonon_runs_that_stop_are_flagged():
+    def notes(**settings):
+        return " | ".join(workflow.warnings(_si(), {"wf_phonon_gamma": True, **settings}))
+
+    assert "stops with occupations = 'tetrahedra'" in notes(occupations="tetrahedra")
+    assert "stops with occupations" not in notes(occupations="tetrahedra_opt")
+    assert "D3 Hessian" in notes(vdw="grimme-d3")
+    assert "D3 Hessian" not in notes(vdw="grimme-d2")
+
+
+def _monolayer():
+    return _cell(
+        cm.cell_vectors((2.5, 2.5, 20.0), (90, 90, 120)),
+        [("B", (1 / 3, 2 / 3, 0.5)), ("N", (2 / 3, 1 / 3, 0.5))],
+    )
+
+
+@pytest.mark.parametrize(
+    "isolated", [{"assume_isolated": "2D"}, {"extra_namelists": {"SYSTEM": "assume_isolated = '2D'"}}]
+)
+def test_phonons_of_a_monolayer_keep_the_2d_cutoff(isolated):
+    settings = {"wf_phonon_dispersion": True, "occupations": "fixed", **isolated}
+    assert not any("assume_isolated" in n for n in workflow.warnings(_monolayer(), settings))
+    _, text = _files(settings, _monolayer())
+    for name in ("q2r", "matdyn", "phdos"):
+        assert "loto_2d = .true." in text[f"pwscf.{name}.in"]
+    assert "loto_2d" not in _files({"wf_phonon_dispersion": True}, _monolayer())[1]["pwscf.q2r.in"]
+    other = {"wf_phonon_dispersion": True, "assume_isolated": "esm"}
+    assert any("only '2D'" in n for n in workflow.warnings(_monolayer(), other))
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{"occupations": "tetrahedra_opt"}, {"extra_namelists": {"SYSTEM": "Occupations = 'tetrahedra'\nnbnd = 9"}}],
+)
+def test_the_band_step_of_a_tetrahedron_run_uses_smearing(settings):
+    _, text = _files({"wf_bands": True, **settings})
+    assert "tetrahedra" in text["pwscf.scf.in"]
+    assert "occupations = 'smearing'" in text["pwscf.bands.in"]
+    assert "tetrahedra" not in text["pwscf.bands.in"]
+    assert ("nbnd = 9" in text["pwscf.bands.in"]) == ("extra_namelists" in settings)
+    assert "occupations = 'fixed'" in _files({"wf_bands": True, "occupations": "fixed"})[1]["pwscf.bands.in"]
+
+
+def test_the_nscf_of_a_slab_has_no_shift_along_the_vacuum():
+    settings = {"wf_dos": True, "kmesh": [4, 4, 1], "kshift": [1, 1, 1]}
+    _, text = _files(settings, _monolayer())
+    assert "K_POINTS automatic\n4 4 1 1 1 0" in text["pwscf.scf.in"]
+    assert "K_POINTS automatic\n8 8 1 1 1 0" in text["pwscf.nscf.in"]
+    assert "8 8 8 1 1 1" in _files({**settings, "kmesh": [4, 4, 4]})[1]["pwscf.nscf.in"]
+
+
+@pytest.mark.parametrize(
+    "lattice, atoms, cells",
+    [
+        (np.eye(3) * 2.87, [("Fe", (0, 0, 0)), ("Fe", (0.5, 0.5, 0.5))], 2),
+        (np.diag([3.8, 3.8, 9.5]), [("Ti", (0, 0, 0)), ("Ti", (0.5, 0.5, 0.5))], 2),
+        (np.diag([6.4, 3.2, 5.0]), [("Mg", (0, 0, 0)), ("Mg", (0.5, 0, 0))], 2),
+    ],
+)
+def test_folded_bands_are_announced_for_every_centred_or_repeated_cell(lattice, atoms, cells):
+    cell = _cell(lattice, atoms)
+    for step in ("wf_bands", "wf_phonon_dispersion"):
+        assert any(f"holds {cells} primitive cells" in n for n in workflow.warnings(cell, {step: True}))
+    assert not any("primitive cells" in n for n in workflow.warnings(cell, {"wf_dos": True}))
+    assert not any("primitive cells" in n for n in workflow.warnings(cm.primitive_cell(cell), {"wf_bands": True}))
+
+
+def test_a_primitive_cubic_cell_is_not_told_to_reduce():
+    perovskite = _cell(
+        np.eye(3) * 3.9,
+        [("Sr", (0, 0, 0)), ("Ti", (0.5, 0.5, 0.5))]
+        + [("O", p) for p in ((0.5, 0.5, 0), (0.5, 0, 0.5), (0, 0.5, 0.5))],
+    )
+    assert workflow.warnings(perovskite, {"wf_bands": True}) == []
+
+
+def test_sending_upf_files_that_were_not_scanned_is_flagged():
+    settings = {"wf_bands": True, "wf_send_upf": True}
+    assert any("no UPF file is chosen for Si" in n for n in workflow.warnings(_si(), settings))
+    settings["pseudo_files"] = {"Si": "Si.UPF"}
+    assert not any("UPF" in n for n in workflow.warnings(_si(), settings))
