@@ -580,6 +580,7 @@ def test_a_crystal_is_written_neutral(open_dialog, tmp_path):
 
 
 def test_a_crystal_shown_in_3d_is_taken_up_with_its_cell(open_dialog, tmp_path):
+    pytest.importorskip("rdkit")
     from shared_fixtures import CUBIC_CIF
 
     path = tmp_path / "fe.cif"
@@ -595,6 +596,7 @@ def test_a_crystal_shown_in_3d_is_taken_up_with_its_cell(open_dialog, tmp_path):
 
 
 def test_an_incomplete_cif_is_reported_also_as_a_supercell(open_dialog, tmp_path):
+    pytest.importorskip("rdkit")
     from shared_fixtures import CUBIC_CIF
 
     path = tmp_path / "fe.cif"
