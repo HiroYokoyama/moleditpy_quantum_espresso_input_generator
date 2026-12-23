@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 from typing import Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -33,7 +34,7 @@ from PySide6.QtWidgets import (
 from . import PLUGIN_NAME, PLUGIN_VERSION
 from . import cluster_link, kpath, writer, pseudos, workflow
 from .cell_model import molecule_charge_and_multiplicity
-from .structure_panel import accept_drop_as_copy, SOURCE_MOLECULE, StructurePanel, dropped_cif_path
+from .structure_panel import MOLECULE_CELLS, StructurePanel, accept_drop_as_copy, dropped_cif_path
 
 
 class QeInputDialog(QDialog):
@@ -60,6 +61,7 @@ class QeInputDialog(QDialog):
         self.setAcceptDrops(True)
         self._updating = False
         self._cell = None
+        self._last_settings = None  # to tell an edit from a refresh
         self._get_molecule = get_molecule
         self._pseudo_files = {}
 
@@ -628,6 +630,7 @@ class QeInputDialog(QDialog):
             self.structure_panel.apply_settings(settings)
         finally:
             self._updating = False
+        self._last_settings = None  # shown, not edited
         self.update_preview()
 
     def read_settings(self) -> dict:
@@ -704,10 +707,18 @@ class QeInputDialog(QDialog):
     def update_preview(self, *_args) -> None:
         if self._updating:
             return
+        error = ""
+        try:
+            self._cell = self.structure_panel.build_cell()
+        except (ValueError, OSError) as exc:
+            self._cell = None
+            error = str(exc)
         self._apply_auto_charge()
         settings = self.read_settings()
         self.persistent_settings.update(settings)
-        if self.mark_modified is not None:
+        edited = self._last_settings is not None and settings != self._last_settings
+        self._last_settings = settings
+        if edited and self.mark_modified is not None:
             try:
                 self.mark_modified()
             except Exception:  # pragma: no cover - host API guard
@@ -718,12 +729,9 @@ class QeInputDialog(QDialog):
         self.degauss_spin.setEnabled(self.occupations_combo.currentText() == "smearing")
         self.magnetization_spin.setEnabled(self.nspin_check.isChecked())
 
-        try:
-            self._cell = self.structure_panel.build_cell()
-        except (ValueError, OSError) as exc:
-            self._cell = None
-            self.structure_panel.refresh_summary(error=str(exc))
-            self.preview.setPlainText(f"! {exc}")
+        if self._cell is None:
+            self.structure_panel.refresh_summary(error=error)
+            self._show_text(f"! {error}")
             self._show_warnings([])
             self.save_button.setEnabled(False)
             return
@@ -735,16 +743,46 @@ class QeInputDialog(QDialog):
         try:
             content = self._content(settings)
         except ValueError as exc:
-            self.preview.setPlainText(f"! Invalid input: {exc}")
+            self._show_text(f"! Invalid input: {exc}")
             self._show_warnings(writer.validate(self._cell, check))
             self.save_button.setEnabled(False)
             return
-        self.preview.setPlainText(content)
+        self._show_text(content)
         messages = writer.validate(self._cell, check)
         if is_workflow:
             messages += workflow.warnings(self._cell, settings)
         self._show_warnings(messages)
         self.save_button.setEnabled(True)
+
+    def _show_text(self, text: str) -> None:
+        """Set the preview; the same text again must not scroll it back to the top."""
+        if text != self.preview.toPlainText():
+            self.preview.setPlainText(text)
+
+    def event(self, event) -> bool:
+        """Coming back from the main window: write the molecule as it is now."""
+        handled = super().event(event)
+        if (
+            event.type() == QEvent.Type.WindowActivate
+            and getattr(self, "_last_settings", None) is not None
+            and self.isVisible()  # a closed dialog must not draw into the host
+        ):
+            self.update_preview()
+        return handled
+
+    def forget_molecule(self) -> None:
+        """Another document is being opened: drop the old molecule, rebuild afterwards.
+
+        The host calls the plugins before it restores the molecule, so the rebuild has
+        to wait until it is done.
+        """
+        self.structure_panel.forget_source_molecule()
+        QTimer.singleShot(0, self, self._refresh_after_load)
+
+    def _refresh_after_load(self) -> None:
+        if self.isVisible():
+            self._last_settings = None  # loading is not an edit
+            self.update_preview()
 
     @staticmethod
     def _checked_settings(settings) -> dict:
@@ -790,18 +828,16 @@ class QeInputDialog(QDialog):
         )
 
     def _apply_auto_charge(self) -> None:
-        if not self.auto_charge_check.isChecked() or self._get_molecule is None:
+        if not self.auto_charge_check.isChecked() or self._cell is None:
             return
-        # The molecule open in MoleditPy only describes a cell boxed from it.
-        # For a CIF its charge belongs to something else
-        # entirely, so a crystal is written neutral rather than keeping
-        # whatever the molecule last put in the box.
-        if self.structure_panel.source_combo.currentText() != SOURCE_MOLECULE:
+        # The molecule open in MoleditPy says nothing about a CIF, so a crystal is written
+        # neutral rather than keeping whatever the molecule last put in the box.
+        if self._cell.source not in MOLECULE_CELLS:
             charge, multiplicity = 0, 1
         else:
             try:
-                charge, multiplicity = molecule_charge_and_multiplicity(self._get_molecule())
-            except (ValueError, AttributeError, TypeError):
+                charge, multiplicity = self._cell_charge_and_multiplicity()
+            except (ValueError, AttributeError, TypeError, IndexError):
                 return
         blocked = self._updating
         self._updating = True
@@ -812,6 +848,15 @@ class QeInputDialog(QDialog):
                 self.nspin_check.setChecked(True)
         finally:
             self._updating = blocked
+
+    def _cell_charge_and_multiplicity(self):
+        """Summed over the atoms of the cell, so that a supercell holds every copy's charge."""
+        # Not the host's molecule, which may be the 3D preview of the supercell.
+        molecule = self.structure_panel.source_molecule()
+        atoms = [molecule.GetAtomWithIdx(atom.source_index) for atom in self._cell.atoms]
+        return molecule_charge_and_multiplicity(
+            SimpleNamespace(GetNumAtoms=lambda: len(atoms), GetAtomWithIdx=lambda i: atoms[i])
+        )
 
     def _browse_pseudo_folder(self) -> None:  # pragma: no cover - file dialog
         folder = QFileDialog.getExistingDirectory(
@@ -872,6 +917,7 @@ class QeInputDialog(QDialog):
         self.warning_label.setVisible(True)
 
     def copy_preview(self) -> None:
+        self.update_preview()
         clipboard = QApplication.clipboard()
         if clipboard is not None:
             clipboard.setText(self.preview.toPlainText())
@@ -890,6 +936,7 @@ class QeInputDialog(QDialog):
 
     def submit_to_cluster(self) -> None:
         """Hand the written input (or workflow) to Job Manager. Writes it first when needed."""
+        self.update_preview()
         path = self._saved_path if self._saved_is_current() else self._write_input(announce=False)
         if path is None:
             return  # nothing valid to write, or the save was cancelled
@@ -909,6 +956,7 @@ class QeInputDialog(QDialog):
 
     def _write_input(self, announce: bool) -> Optional[str]:
         """Ask for a file name and write the input. The path, or None if nothing was written."""
+        self.update_preview()  # nothing tells the dialog that the molecule was edited
         if self._cell is None:
             QMessageBox.warning(
                 self, "Quantum ESPRESSO Input Generator", "There is no valid structure to write."

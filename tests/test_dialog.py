@@ -427,3 +427,218 @@ def test_a_source_that_can_only_move_is_refused_by_the_dialog(dialog, tmp_path):
     dialog.dropEvent(event)
     assert not event.isAccepted()
     assert dialog.structure_panel.cif_edit.text() == before
+
+
+# -- the molecule and the crystal in the host -------------------------------
+
+
+class _Host:
+    """A context whose molecule the previews replace, as in MoleditPy."""
+
+    def __init__(self, molecule):
+        from shared_fixtures import _RecordingPlotter
+
+        self.current_molecule = molecule
+        self.plotter = _RecordingPlotter()
+
+
+def _rdkit_molecule(smiles="O"):
+    chem = pytest.importorskip("rdkit.Chem")
+    from rdkit.Chem import AllChem
+
+    molecule = chem.AddHs(chem.MolFromSmiles(smiles))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=7) == 0
+    return molecule
+
+
+@pytest.fixture
+def open_dialog(qapp):
+    opened = []
+
+    def _open(host, **settings):
+        dlg = QeInputDialog(
+            persistent_settings={
+                **writer.default_settings(), "position_units": "angstrom", **settings
+            },
+            get_molecule=lambda: host.current_molecule,
+            context=host,
+        )
+        dlg.show()
+        opened.append(dlg)
+        return dlg
+
+    yield _open
+    for dlg in opened:
+        dlg.close()
+        dlg.deleteLater()
+
+
+def _positions(text):
+    rows = text.split("ATOMIC_POSITIONS")[1].splitlines()[1:]
+    result = []
+    for row in rows:
+        fields = row.split()
+        if len(fields) < 4:
+            break
+        result.append([float(value) for value in fields[1:4]])
+    return result
+
+
+def _distance(text, first=0, second=1):
+    rows = _positions(text)
+    return sum((a - b) ** 2 for a, b in zip(rows[first], rows[second])) ** 0.5
+
+
+def _stretch(host, atom=1, by=0.5):
+    """Lengthen the bond between atom 0 and another in place, as an optimizer does."""
+    from rdkit.Geometry import Point3D
+
+    conformer = host.current_molecule.GetConformer()
+    start, end = conformer.GetAtomPosition(0), conformer.GetAtomPosition(atom)
+    length = start.Distance(end)
+    factor = (length + by) / length
+    conformer.SetAtomPosition(atom, Point3D(*(
+        getattr(start, axis) + factor * (getattr(end, axis) - getattr(start, axis))
+        for axis in "xyz"
+    )))
+    return length + by
+
+
+def test_a_molecule_edited_in_the_host_is_followed_on_return(open_dialog, qapp):
+    from PySide6.QtCore import QEvent
+
+    host = _Host(_rdkit_molecule())
+    dlg = open_dialog(host)
+    length = _stretch(host)
+    assert _distance(dlg.preview.toPlainText()) != pytest.approx(length, abs=1e-3)
+    qapp.sendEvent(dlg, QEvent(QEvent.Type.WindowActivate))
+    assert _distance(dlg.preview.toPlainText()) == pytest.approx(length, abs=1e-3)
+
+
+def test_saving_writes_the_molecule_as_it_is_now(open_dialog, tmp_path, monkeypatch):
+    host = _Host(_rdkit_molecule())
+    dlg = open_dialog(host)
+    length = _stretch(host)
+    target = tmp_path / "water.in"
+    monkeypatch.setattr(
+        "qe_input_generator.main_dialog.QFileDialog.getSaveFileName",
+        lambda *a, **k: (str(target), ""),
+    )
+    assert dlg._write_input(announce=False) == str(target)
+    assert _distance(target.read_text(encoding="utf-8")) == pytest.approx(length, abs=1e-3)
+
+
+def test_copying_takes_the_molecule_as_it_is_now(open_dialog, qapp):
+    from PySide6.QtWidgets import QApplication
+
+    host = _Host(_rdkit_molecule())
+    dlg = open_dialog(host)
+    length = _stretch(host)
+    dlg.copy_preview()
+    assert _distance(QApplication.clipboard().text()) == pytest.approx(length, abs=1e-3)
+
+
+def test_coming_back_without_a_change_is_not_an_edit(open_dialog, qapp):
+    from PySide6.QtCore import QEvent
+
+    dlg = open_dialog(_Host(_rdkit_molecule()))
+    marks = []
+    dlg.mark_modified = lambda: marks.append(1)
+    qapp.sendEvent(dlg, QEvent(QEvent.Type.WindowActivate))
+    assert marks == []
+
+
+def test_auto_charge_counts_every_copy_of_a_supercell_shown_in_3d(open_dialog):
+    """The host then holds the supercell without the charges the user drew."""
+    host = _Host(_rdkit_molecule("[NH4+]"))
+    dlg = open_dialog(host, auto_charge=True)
+    assert dlg.charge_spin.value() == pytest.approx(1.0)
+    dlg.structure_panel.repeat_spins[0].setValue(2)
+    dlg.update_preview()
+    dlg.structure_panel.preview_in_3d()
+    dlg.update_preview()
+    assert len(dlg._cell.atoms) == 10
+    assert dlg.charge_spin.value() == pytest.approx(2.0)
+
+
+def test_auto_charge_reads_the_molecule_in_a_typed_in_cell(open_dialog):
+    from qe_input_generator.structure_panel import SOURCE_MANUAL
+
+    dlg = open_dialog(_Host(_rdkit_molecule("[NH4+]")), auto_charge=True)
+    dlg.structure_panel.source_combo.setCurrentText(SOURCE_MANUAL)
+    assert dlg.charge_spin.value() == pytest.approx(1.0)
+
+
+def test_a_crystal_is_written_neutral(open_dialog, tmp_path):
+    from shared_fixtures import CUBIC_CIF
+
+    path = tmp_path / "fe.cif"
+    path.write_text(CUBIC_CIF, encoding="utf-8")
+    dlg = open_dialog(_Host(_rdkit_molecule("[NH4+]")), auto_charge=True)
+    dlg.structure_panel.load_cif_path(str(path))
+    assert dlg.charge_spin.value() == 0.0
+
+
+def test_a_crystal_shown_in_3d_is_taken_up_with_its_cell(open_dialog, tmp_path):
+    pytest.importorskip("rdkit")
+    from shared_fixtures import CUBIC_CIF
+
+    path = tmp_path / "fe.cif"
+    path.write_text(CUBIC_CIF, encoding="utf-8")
+    host = _Host(None)
+    first = open_dialog(host)
+    first.structure_panel.load_cif_path(str(path))
+    first.close()
+    second = open_dialog(host)
+    assert second._cell.source == "molecule_cell"
+    assert second._cell.lengths == pytest.approx((4.0, 4.0, 4.0))
+    assert len(second._cell.atoms) == 2
+
+
+def test_an_incomplete_cif_is_reported_also_as_a_supercell(open_dialog, tmp_path):
+    pytest.importorskip("rdkit")
+    from shared_fixtures import CUBIC_CIF
+
+    path = tmp_path / "fe.cif"
+    path.write_text(
+        CUBIC_CIF.replace("loop_\n_symmetry_equiv_pos_as_xyz\n'x, y, z'\n'x+1/2, y+1/2, z+1/2'\n", "")
+        .replace("'I m -3 m'", "'not a group'"),
+        encoding="utf-8",
+    )
+    host = _Host(None)
+    dlg = open_dialog(host)
+    dlg.structure_panel.load_cif_path(str(path))
+    dlg.structure_panel.repeat_spins[0].setValue(2)
+    dlg.update_preview()
+    assert len(dlg._cell.atoms) == 2
+    assert not dlg.warning_label.isHidden()
+    assert "only the asymmetric unit" in dlg.warning_label.text()
+    # Also by the next generator, which reads the crystal from the 3D view.
+    dlg.close()
+    second = open_dialog(host)
+    assert second._cell.source == "molecule_cell"
+    assert "only the asymmetric unit" in second.warning_label.text()
+
+
+def test_an_unreadable_symmetry_row_is_refused_with_the_row(open_dialog, tmp_path):
+    from shared_fixtures import CUBIC_CIF
+
+    path = tmp_path / "fe.cif"
+    path.write_text(CUBIC_CIF.replace("z+1/2'", "q+1/2'"), encoding="utf-8")
+    dlg = open_dialog(_Host(None))
+    dlg.structure_panel.load_cif_path(str(path))
+    assert "q+1/2" in dlg.preview.toPlainText()
+    assert not dlg.save_button.isEnabled()
+
+
+def test_the_molecule_of_a_closed_document_is_dropped(open_dialog, qapp):
+    host = _Host(_rdkit_molecule())
+    dlg = open_dialog(host)
+    host.current_molecule = None
+    dlg.forget_molecule()
+    qapp.processEvents()
+    assert dlg._cell is None
+    assert not dlg.save_button.isEnabled()
+    host.current_molecule = _rdkit_molecule("N")
+    dlg.update_preview()
+    assert len(dlg._cell.atoms) == 4

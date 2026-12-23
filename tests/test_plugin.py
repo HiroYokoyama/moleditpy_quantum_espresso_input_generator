@@ -128,6 +128,33 @@ def test_load_handler_updates_settings(context):
     assert plugin.current_settings["ecutwfc"] == 45.0
 
 
+def test_load_handler_leaves_nothing_of_the_last_project(context):
+    """An older project lacks keys; the last project's value must not stay for them."""
+    plugin.current_settings["tot_charge"] = 2.0
+    context.load_handlers[0]({"settings": {"ecutwfc": 45.0}})
+    assert plugin.current_settings["tot_charge"] == 0.0
+
+
+def test_loaded_settings_are_saved_again_without_opening_the_dialog(context):
+    context.load_handlers[0]({"settings": {"ecutwfc": 45.0}})
+    assert context.save_handlers[0]()["settings"]["ecutwfc"] == 45.0
+
+
+def test_a_closed_dialog_does_not_draw_into_a_loaded_project(context):
+    calls = []
+
+    class _Dialog:
+        def isVisible(self):
+            return False
+
+        def apply_settings(self, settings):
+            calls.append(settings)
+
+    context.windows[plugin.WINDOW_ID] = _Dialog()
+    context.load_handlers[0]({"settings": {"ecutwfc": 45.0}})
+    assert calls == []
+
+
 def test_load_handler_ignores_junk(context):
     before = dict(plugin.current_settings)
     context.load_handlers[0](None)
@@ -159,6 +186,12 @@ def test_load_handler_pushes_into_an_open_dialog(context):
     applied = {}
 
     class _Dialog:
+        def isVisible(self):
+            return True
+
+        def forget_molecule(self):
+            pass
+
         def apply_settings(self, settings):
             applied.update(settings)
 
@@ -169,6 +202,12 @@ def test_load_handler_pushes_into_an_open_dialog(context):
 
 def test_load_handler_survives_a_broken_dialog(context):
     class _Dialog:
+        def isVisible(self):
+            return True
+
+        def forget_molecule(self):
+            pass
+
         def apply_settings(self, settings):
             raise RuntimeError("wrapped C/C++ object deleted")
 

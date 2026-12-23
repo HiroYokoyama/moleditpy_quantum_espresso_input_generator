@@ -420,3 +420,54 @@ def test_an_upper_case_band_path_is_recognised(water_cell):
         "extra_cards": "K_POINTS CRYSTAL_B\n2\n0 0 0 10\n0.5 0 0 1\n",
     }
     assert not any("replace it with a path" in m for m in writer.validate(water_cell, settings))
+
+
+# -- effective screening medium ---------------------------------------------
+
+
+def _slab(heights=(0.0, 2.0, 4.0), angles=(90.0, 90.0, 90.0)):
+    lattice = cm.cell_vectors((4.0, 4.0, 20.0), angles)
+    atoms = tuple(
+        cm.CellAtom(f"Cu{i + 1}", "Cu", [0.0, 0.0, z / 20.0], z / 20.0 * lattice[2])
+        for i, z in enumerate(heights)
+    )
+    return cm.Cell("slab", (4.0, 4.0, 20.0), angles, lattice, atoms, source="cif")
+
+
+ESM = {"assume_isolated": "esm", "kmesh": [8, 8, 1]}
+
+
+def _heights(text):
+    return [float(row.split()[3]) for row in card(text, "ATOMIC_POSITIONS")[1]]
+
+
+def test_esm_names_its_boundary_because_the_default_is_no_esm():
+    assert namelist(writer.build_input(_slab(), ESM), "SYSTEM")["esm_bc"] == "'bc1'"
+    assert "esm_bc" not in writer.build_input(_slab(), {"assume_isolated": "2D"})
+
+
+def test_a_typed_esm_boundary_is_kept():
+    for typed in ("esm_bc = 'bc3'", "assume_isolated = 'esm'\nesm_bc = 'bc3'"):
+        settings = {**ESM, "extra_namelists": {"SYSTEM": typed}}
+        text = writer.build_input(_slab(), settings)
+        assert namelist(text, "SYSTEM")["esm_bc"] == "'bc3'"
+        assert text.count("esm_bc") == 1
+
+
+@pytest.mark.parametrize("units", writer.POSITION_UNITS)
+@pytest.mark.parametrize("heights", [(0.0, 2.0, 4.0), (19.0, 1.0, 3.0), (8.0, 10.0, 12.0)])
+def test_the_slab_is_centred_at_zero_for_esm(units, heights):
+    text = writer.build_input(_slab(heights), {**ESM, "position_units": units})
+    scale = 20.0 if units.startswith("crystal") else 1.0
+    assert [z * scale for z in _heights(text)] == pytest.approx([-2.0, 0.0, 2.0], abs=1e-6)
+
+
+def test_positions_stay_without_esm():
+    for settings in ({}, {**ESM, "extra_namelists": {"SYSTEM": "esm_bc = 'pbc'"}}):
+        assert _heights(writer.build_input(_slab(), settings)) == pytest.approx([0.0, 0.1, 0.2])
+
+
+def test_a_variable_cell_run_keeps_c_with_esm():
+    text = writer.build_input(_slab(), {**ESM, "calculation": "vc-relax"})
+    assert namelist(text, "CELL")["cell_dofree"] == "'2Dxy'"
+    assert "cell_dofree" not in writer.build_input(_slab(), {"calculation": "vc-relax"})
