@@ -305,7 +305,7 @@ def assume_isolated_keyword(settings: Dict) -> str:
     return choice
 
 
-def _typed_system(settings: Dict) -> Dict[str, str]:
+def typed_system(settings: Dict) -> Dict[str, str]:
     """The keywords typed for &SYSTEM, without the quotes around their values."""
     return {
         _key_name(key): value.strip("'\" ")
@@ -315,12 +315,12 @@ def _typed_system(settings: Dict) -> Dict[str, str]:
 
 def occupations_in_input(settings: Dict) -> str:
     """The occupations pw.x reads; a typed keyword replaces the choice in the dialog."""
-    return _typed_system(settings).get("occupations", settings.get("occupations", "smearing"))
+    return typed_system(settings).get("occupations", settings.get("occupations", "smearing"))
 
 
 def isolated_in_input(settings: Dict) -> Tuple[str, str]:
     """(assume_isolated, esm_bc) as pw.x reads them, typed keywords included."""
-    typed = _typed_system(settings)
+    typed = typed_system(settings)
     isolated = typed.get("assume_isolated", assume_isolated_keyword(settings))
     # pw.x's own default, 'pbc', is a periodic calculation without ESM.
     return isolated, typed.get("esm_bc", "bc1") if isolated == "esm" else ""
@@ -328,7 +328,7 @@ def isolated_in_input(settings: Dict) -> Tuple[str, str]:
 
 def is_noncollinear(settings: Dict) -> bool:
     """True when noncolin is typed in &SYSTEM; each band then holds one electron."""
-    return _typed_system(settings).get("noncolin", "").lower().lstrip(".").startswith("t")
+    return typed_system(settings).get("noncolin", "").lower().lstrip(".").startswith("t")
 
 
 def threshold(settings: Dict, key: str, default: float) -> float:
@@ -366,7 +366,7 @@ def _makov_payne_side(cell: Cell, settings: Dict) -> float:
         return 0.0
     typed = [
         key
-        for key in _typed_system(settings)
+        for key in typed_system(settings)
         if key in ("ibrav", "a", "b", "c", "cosab", "cosac", "cosbc") or key.startswith("celldm")
     ]
     if typed:
@@ -767,7 +767,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
             "unrecognised-functional error."
         )
 
-    functional = _typed_system(settings).get("input_dft", settings.get("functional", ""))
+    functional = typed_system(settings).get("input_dft", settings.get("functional", ""))
     if str(functional).upper() == "PW91" and settings.get("vdw") == "grimme-d3":
         messages.append(
             "grimme-d3 has no parameters for PW91 and pw.x stops. Use another functional or "

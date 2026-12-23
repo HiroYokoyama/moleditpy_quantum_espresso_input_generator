@@ -102,10 +102,10 @@ def test_dialog_reports_a_missing_molecule(qapp):
 
 @pytest.mark.parametrize(
     "text,expected",
-    [("1.0d-8", 1e-8), ("1e-6", 1e-6), ("0.5", 0.5), ("junk", 42.0), (None, 42.0)],
+    [("1.0d-8", 1e-8), ("1e-6", 1e-6), ("0.5", 0.5), ("junk", "junk"), ("1e-12 Ry", "1e-12 Ry")],
 )
-def test_to_float_accepts_fortran_exponents(text, expected):
-    assert _to_float(text, 42.0) == expected
+def test_to_float_accepts_fortran_exponents_and_keeps_what_it_cannot_read(text, expected):
+    assert _to_float(text) == expected
 
 
 def test_dialog_save_writes_the_input(dialog, tmp_path, monkeypatch):
@@ -651,3 +651,182 @@ def test_the_molecule_of_a_closed_document_is_dropped(open_dialog, qapp):
     host.current_molecule = _rdkit_molecule("N")
     dlg.update_preview()
     assert len(dlg._cell.atoms) == 4
+
+
+# -- charge, spin and thresholds --------------------------------------------
+
+
+def test_a_drawn_charge_or_radical_that_is_not_written_is_flagged(open_dialog):
+    dlg = open_dialog(_Host(_rdkit_molecule("[NH4+]")))
+    assert "has the charge +1, but tot_charge = 0" in dlg.warning_label.text()
+    dlg.charge_spin.setValue(1.0)
+    assert "has the charge" not in dlg.warning_label.text()
+    dlg = open_dialog(_Host(_rdkit_molecule("[CH3]")))
+    assert "1 unpaired electron," in dlg.warning_label.text()
+    dlg.auto_charge_check.setChecked(True)
+    assert "unpaired" not in dlg.warning_label.text()
+    dlg = open_dialog(_Host(_rdkit_molecule("O")))
+    assert "drawn structure" not in dlg.warning_label.text()
+
+
+def test_keywords_typed_for_the_drawn_ion_are_accepted(open_dialog):
+    typed = {"SYSTEM": "tot_charge = 1\nnspin = 2\nstarting_magnetization(1) = 0.5"}
+    for smiles in ("[NH4+]", "[CH3]"):
+        dlg = open_dialog(_Host(_rdkit_molecule(smiles)), extra_namelists=typed)
+        assert "drawn structure" not in dlg.warning_label.text()
+
+
+def test_spin_polarisation_goes_with_the_radical(open_dialog):
+    host = _Host(_rdkit_molecule("[CH3]"))
+    dlg = open_dialog(host, auto_charge=True)
+    assert dlg.nspin_check.isChecked()
+    # Also in a project that is saved and opened again.
+    again = open_dialog(host, **dlg.read_settings())
+    for shown in (dlg, again):
+        host.current_molecule = _rdkit_molecule("O")
+        shown.forget_molecule()
+        shown.update_preview()
+        assert not shown.nspin_check.isChecked()
+        assert "nspin" not in shown.preview.toPlainText()
+
+
+def test_spin_polarisation_ticked_by_the_user_stays(open_dialog):
+    host = _Host(_rdkit_molecule("O"))
+    dlg = open_dialog(host, auto_charge=True)
+    dlg.nspin_check.setChecked(True)
+    dlg.update_preview()
+    assert dlg.nspin_check.isChecked()
+
+
+def test_the_charge_box_holds_a_large_supercell(dialog):
+    dialog.charge_spin.setValue(24.0)
+    assert "tot_charge" in dialog.preview.toPlainText()
+    assert dialog.charge_spin.value() == 24.0
+
+
+@pytest.mark.parametrize("text", ["1,0e-12", "1e-12 Ry", ""])
+def test_an_unreadable_threshold_blocks_the_input(dialog, text):
+    dialog.conv_thr_edit.setText(text)
+    assert f"conv_thr = '{text}' is not a number" in dialog.preview.toPlainText()
+    assert not dialog.save_button.isEnabled()
+    dialog.wf_bands_check.setChecked(True)
+    dialog.wf_phonon_gamma_check.setChecked(True)
+    assert not dialog.save_button.isEnabled()
+    dialog.conv_thr_edit.setText("1.0d-12")
+    assert "1.0000d-12" in dialog.preview.toPlainText()
+    assert dialog.save_button.isEnabled()
+
+
+def test_the_optimisation_of_a_workflow_is_checked_too(dialog):
+    dialog.ecutwfc_spin.setValue(40.0)
+    dialog.extra_edits["CELL"].setPlainText("press_conv_thr = 0.1")
+    dialog.wf_bands_check.setChecked(True)
+    assert "Pulay" not in dialog.warning_label.text()
+    dialog.wf_optimize_combo.setCurrentText("vc-relax")
+    text = dialog.warning_label.text()
+    assert "Pulay" in text and "shrinks the vacuum" in text
+    assert "has no &CELL namelist" not in text
+
+
+# -- choosing the UPF files -------------------------------------------------
+
+
+@pytest.fixture
+def upf_dialog(dialog, tmp_path):
+    folder = tmp_path / "upf"
+    folder.mkdir()
+    for name, functional in (
+        ("O.blyp-mt.UPF", "BLYP"),
+        ("O.pbe-rrkjus.UPF", "PBE"),
+        ("O.pbe-n-kjpaw_psl.1.0.0.UPF", "PBE"),
+        ("H.pbe-rrkjus.UPF", "PBE"),
+    ):
+        (folder / name).write_text(f'<PP_HEADER functional="{functional}"/>', encoding="utf-8")
+    dialog.functional_combo.setCurrentText("PBE")
+    dialog.pseudo_search_edit.setText(str(folder))
+    dialog.scan_pseudo_folder()
+    return dialog
+
+
+def test_a_scan_takes_the_functional_and_offers_the_other_files(upf_dialog):
+    assert "O.pbe-rrkjus.UPF" in upf_dialog.preview.toPlainText()
+    assert list(upf_dialog.pseudo_choice_combos) == ["O"]
+    assert "another functional" not in upf_dialog.warning_label.text()
+    upf_dialog.pseudo_choice_combos["O"].setCurrentText("O.blyp-mt.UPF")
+    assert "O.blyp-mt.UPF" in upf_dialog.preview.toPlainText()
+    assert "O.blyp-mt.UPF" in upf_dialog.pseudo_status_label.text()
+    assert "O.blyp-mt.UPF (BLYP)" in upf_dialog.warning_label.text()
+
+
+def test_a_new_pattern_takes_the_files_it_names(upf_dialog):
+    upf_dialog.pseudo_pattern_combo.setCurrentText("{El}.pbe-n-kjpaw_psl.1.0.0.UPF")
+    text = upf_dialog.preview.toPlainText()
+    assert "O.pbe-n-kjpaw_psl.1.0.0.UPF" in text and "H.pbe-rrkjus.UPF" in text
+    assert upf_dialog.pseudo_choice_combos["O"].currentText() == "O.pbe-n-kjpaw_psl.1.0.0.UPF"
+
+
+def test_pseudos_are_copied_to_where_the_input_looks_for_them(upf_dialog, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    job, other = tmp_path / "job", tmp_path / "other"
+    job.mkdir()
+    other.mkdir()
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: "")
+    upf_dialog.copy_pseudos()
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: str(other))
+    upf_dialog.copy_pseudos()  # no input saved yet: asks
+    assert (other / "pseudo" / "H.pbe-rrkjus.UPF").is_file()
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(job / "pw.in"), ""))
+    upf_dialog.save_input()
+    upf_dialog.copy_pseudos()
+    assert (job / "pseudo" / "H.pbe-rrkjus.UPF").is_file()
+
+
+# -- writing a workflow -----------------------------------------------------
+
+
+@pytest.fixture
+def workflow_job(dialog, tmp_path, monkeypatch):
+    """Saves the workflow, answering every question with ``job.answer``."""
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    job = SimpleNamespace(answer=QMessageBox.StandardButton.No, questions=[], folder=tmp_path)
+
+    def question(_parent, _title, text, *_args):
+        job.questions.append(text)
+        return job.answer
+
+    monkeypatch.setattr(QMessageBox, "question", question)
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", lambda *a, **k: (str(tmp_path / "run_pwscf.sh"), "")
+    )
+    dialog.wf_bands_check.setChecked(True)
+    job.save = lambda: dialog._write_input(announce=False)
+    return job
+
+
+def test_saving_a_workflow_asks_before_it_replaces_an_edited_input(workflow_job):
+    from PySide6.QtWidgets import QMessageBox
+
+    assert workflow_job.save() and workflow_job.save()
+    assert workflow_job.questions == []
+    edited = workflow_job.folder / "pwscf.bands.in"
+    edited.write_text("my path", encoding="utf-8")
+    assert workflow_job.save() is None
+    assert edited.read_text(encoding="utf-8") == "my path"
+    [question] = workflow_job.questions
+    assert "pwscf.bands.in" in question and "pwscf.scf.in" not in question
+    workflow_job.answer = QMessageBox.StandardButton.Yes
+    assert workflow_job.save()
+    assert "&CONTROL" in edited.read_text(encoding="utf-8")
+
+
+def test_sending_upf_files_without_a_scan_asks_first(dialog, workflow_job):
+    dialog.wf_send_upf_check.setChecked(True)
+    assert "no UPF file is chosen for" in dialog.warning_label.text()
+    assert workflow_job.save() is None
+    assert not list(workflow_job.folder.iterdir())
+    assert "No UPF file is chosen for" in workflow_job.questions[0]

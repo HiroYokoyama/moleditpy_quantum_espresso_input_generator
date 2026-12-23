@@ -64,6 +64,8 @@ class QeInputDialog(QDialog):
         self._last_settings = None  # to tell an edit from a refresh
         self._get_molecule = get_molecule
         self._pseudo_files = {}
+        self._settings_kept = False  # from a document that is closed now
+        self._nspin_from_molecule = False  # ticked by _apply_auto_charge, not by the user
 
         layout = QVBoxLayout(self)
         self.tabs = QTabWidget()
@@ -94,6 +96,7 @@ class QeInputDialog(QDialog):
         self.warning_label.setWordWrap(True)
         self.warning_label.setTextFormat(Qt.TextFormat.RichText)
         self.warning_label.setStyleSheet("QLabel { color: #b36b00; }")
+        self.warning_label.linkActivated.connect(self._use_default_settings)
         self.warning_label.setVisible(False)
         layout.addWidget(self.warning_label)
 
@@ -175,6 +178,12 @@ class QeInputDialog(QDialog):
         self.pseudo_status_label = QLabel("Not scanned - the pattern above is used.")
         self.pseudo_status_label.setWordWrap(True)
         form.addRow("", self.pseudo_status_label)
+        self.pseudo_choice_widget = QWidget()
+        self.pseudo_choice_form = QFormLayout(self.pseudo_choice_widget)
+        self.pseudo_choice_form.setContentsMargins(0, 0, 0, 0)
+        self.pseudo_choice_widget.setVisible(False)
+        self.pseudo_choice_combos = {}
+        form.addRow("", self.pseudo_choice_widget)
         self.tprnfor_check = QCheckBox("tprnfor (print forces)")
         self.tstress_check = QCheckBox("tstress (print stress)")
         form.addRow("", self.tprnfor_check)
@@ -205,8 +214,8 @@ class QeInputDialog(QDialog):
         outer.addWidget(relax_box)
         outer.addStretch(1)
 
-        for widget in (self.calc_combo, self.pseudo_pattern_combo):
-            widget.currentTextChanged.connect(self.update_preview)
+        self.calc_combo.currentTextChanged.connect(self.update_preview)
+        self.pseudo_pattern_combo.currentTextChanged.connect(self._on_pattern_changed)
         for widget in (
             self.title_edit,
             self.prefix_edit,
@@ -275,7 +284,7 @@ class QeInputDialog(QDialog):
         self.nbnd_spin.setSpecialValueText("auto")
         form.addRow("nbnd:", self.nbnd_spin)
         self.charge_spin = QDoubleSpinBox()
-        self.charge_spin.setRange(-20.0, 20.0)
+        self.charge_spin.setRange(-9999.0, 9999.0)
         self.charge_spin.setSingleStep(1.0)
         self.charge_spin.setDecimals(2)
         form.addRow("tot_charge:", self.charge_spin)
@@ -322,6 +331,7 @@ class QeInputDialog(QDialog):
         self.nbnd_spin.valueChanged.connect(self.update_preview)
         self.auto_charge_check.toggled.connect(self.update_preview)
         self.maxstep_spin.valueChanged.connect(self.update_preview)
+        self.nspin_check.toggled.connect(self._on_nspin_toggled)
         for widget in (self.ecutrho_auto_check, self.nspin_check):
             widget.toggled.connect(self.update_preview)
         self.conv_thr_edit.textChanged.connect(self.update_preview)
@@ -553,6 +563,7 @@ class QeInputDialog(QDialog):
         if settings["diagonalization"] not in writer.DIAGONALIZATION:
             QMessageBox.warning(self, "Unsupported solver", "PPCG is no longer supported. Select a supported diagonalization method.")
         self._updating = True
+        self._settings_kept = False
         try:
             self.calc_combo.setCurrentText(settings.get("calculation", "scf"))
             self.title_edit.setText(str(settings.get("title", "")))
@@ -580,6 +591,7 @@ class QeInputDialog(QDialog):
             self.smearing_combo.setCurrentText(settings.get("smearing", writer.SMEARING[0]))
             self.degauss_spin.setValue(float(settings.get("degauss", 0.01)))
             self.nspin_check.setChecked(bool(settings.get("nspin")))
+            self._nspin_from_molecule = bool(settings.get("nspin_from_molecule", False))
             self.magnetization_spin.setValue(float(settings.get("starting_magnetization", 0.5)))
             self.vdw_combo.setCurrentText(settings.get("vdw", writer.VDW_OPTIONS[0]))
             self.isolated_combo.setCurrentText(
@@ -611,6 +623,7 @@ class QeInputDialog(QDialog):
             self.auto_charge_check.setChecked(bool(settings.get("auto_charge", False)))
             self.pseudo_search_edit.setText(str(settings.get("pseudo_search_dir", "") or ""))
             self._pseudo_files = dict(settings.get("pseudo_files") or {})
+            self._show_pseudo_choices({})
             self.units_combo.setCurrentText(
                 settings.get("position_units", writer.POSITION_UNITS[0])
             )
@@ -644,8 +657,8 @@ class QeInputDialog(QDialog):
             "tprnfor": self.tprnfor_check.isChecked(),
             "tstress": self.tstress_check.isChecked(),
             "nstep": self.nstep_spin.value(),
-            "etot_conv_thr": _to_float(self.etot_edit.text(), 1e-5),
-            "forc_conv_thr": _to_float(self.forc_edit.text(), 1e-4),
+            "etot_conv_thr": _to_float(self.etot_edit.text()),
+            "forc_conv_thr": _to_float(self.forc_edit.text()),
             "press": self.press_spin.value(),
             "temperature": self.temp_spin.value(),
             "dt": self.dt_spin.value(),
@@ -657,10 +670,11 @@ class QeInputDialog(QDialog):
             "smearing": self.smearing_combo.currentText(),
             "degauss": self.degauss_spin.value(),
             "nspin": self.nspin_check.isChecked(),
+            "nspin_from_molecule": self._nspin_from_molecule,
             "starting_magnetization": self.magnetization_spin.value(),
             "vdw": self.vdw_combo.currentText(),
             "assume_isolated": self.isolated_combo.currentText(),
-            "conv_thr": _to_float(self.conv_thr_edit.text(), 1e-8),
+            "conv_thr": _to_float(self.conv_thr_edit.text()),
             "mixing_beta": self.mixing_spin.value(),
             "electron_maxstep": self.maxstep_spin.value(),
             "diagonalization": self.diag_combo.currentText(),
@@ -751,6 +765,10 @@ class QeInputDialog(QDialog):
         messages = writer.validate(self._cell, check)
         if is_workflow:
             messages += workflow.warnings(self._cell, settings)
+        messages += self._drawn_charge_warnings(settings)
+        messages += pseudos.functional_warnings(
+            self._pseudo_files, self.pseudo_search_edit.text().strip(), self._input_dft()
+        )
         self._show_warnings(messages)
         self.save_button.setEnabled(True)
 
@@ -786,9 +804,10 @@ class QeInputDialog(QDialog):
 
     @staticmethod
     def _checked_settings(settings) -> dict:
-        """What validate() should look at: a workflow's own run is its scf."""
+        """What validate() should look at: a workflow's optimisation, or else its scf."""
         if workflow.is_workflow(settings):
-            return {**settings, "calculation": "scf"}
+            optimize = workflow.options(settings)["wf_optimize"]
+            return {**settings, "calculation": "scf" if optimize == "None" else optimize}
         return settings
 
     def _content(self, settings) -> str:
@@ -835,10 +854,10 @@ class QeInputDialog(QDialog):
         if self._cell.source not in MOLECULE_CELLS:
             charge, multiplicity = 0, 1
         else:
-            try:
-                charge, multiplicity = self._cell_charge_and_multiplicity()
-            except (ValueError, AttributeError, TypeError, IndexError):
+            drawn = self._drawn_charge_and_multiplicity()
+            if drawn is None:
                 return
+            charge, multiplicity = drawn
         blocked = self._updating
         self._updating = True
         try:
@@ -846,8 +865,47 @@ class QeInputDialog(QDialog):
             # An open shell needs spin polarisation to be meaningful.
             if multiplicity > 1 and not self.nspin_check.isChecked():
                 self.nspin_check.setChecked(True)
+                self._nspin_from_molecule = True
+            elif multiplicity == 1 and self._nspin_from_molecule:
+                self.nspin_check.setChecked(False)
+                self._nspin_from_molecule = False
         finally:
             self._updating = blocked
+
+    def _on_nspin_toggled(self, _checked) -> None:
+        if not self._updating:
+            self._nspin_from_molecule = False
+
+    def _drawn_charge_and_multiplicity(self):
+        """(charge, multiplicity) of the drawn molecule in the cell, or None."""
+        if self._cell is None or self._cell.source not in MOLECULE_CELLS:
+            return None
+        try:
+            return self._cell_charge_and_multiplicity()
+        except (ValueError, AttributeError, TypeError, IndexError):
+            return None
+
+    def _drawn_charge_warnings(self, settings) -> list:
+        """What the drawing says and the input does not."""
+        drawn = self._drawn_charge_and_multiplicity()
+        if drawn is None:
+            return []
+        charge, multiplicity = drawn
+        typed = writer.typed_system(settings)
+        hint = "Tick 'Read the charge from the molecule' on the System tab to use it."
+        messages = []
+        written = typed.get("tot_charge", settings["tot_charge"])
+        if charge and "tot_charge" not in typed and abs(written - charge) > 1e-9:
+            messages.append(
+                f"The drawn structure has the charge {charge:+d}, but tot_charge = {written:g}. {hint}"
+            )
+        if multiplicity > 1 and not settings["nspin"] and not {"nspin", "noncolin"} & set(typed):
+            count = multiplicity - 1
+            messages.append(
+                f"The drawn structure has {count} unpaired electron{'s' if count > 1 else ''}, but "
+                f"the run is not spin polarised. {hint}"
+            )
+        return messages
 
     def _cell_charge_and_multiplicity(self):
         """Summed over the atoms of the cell, so that a supercell holds every copy's charge."""
@@ -872,8 +930,12 @@ class QeInputDialog(QDialog):
             self.pseudo_status_label.setText("Load a structure first.")
             return
         elements = [element for element, _ in writer.sorted_by_species(self._cell)[1]]
-        chosen, missing = pseudos.match_elements(elements, folder)
+        chosen, missing = pseudos.match_elements(
+            elements, folder, self.pseudo_pattern_combo.currentText(), self._input_dft()
+        )
         self._pseudo_files = chosen
+        available = pseudos.scan_folder(folder)
+        self._show_pseudo_choices({element: available[element] for element in chosen})
         if not folder:
             self.pseudo_status_label.setText("Choose a folder to scan for UPF files.")
         elif chosen:
@@ -886,6 +948,66 @@ class QeInputDialog(QDialog):
             )
         self.update_preview()
 
+    def _input_dft(self) -> str:
+        """The functional pw.x is told to use, or "" when the UPF files decide."""
+        name = self.functional_combo.currentText()
+        return "" if name == writer.FUNCTIONALS[0] else name
+
+    def _show_pseudo_choices(self, available) -> None:
+        """One selector per element with more than one file in the scanned folder."""
+        while self.pseudo_choice_form.rowCount():
+            self.pseudo_choice_form.removeRow(0)
+        self.pseudo_choice_combos = {}
+        for element, names in available.items():
+            if len(names) < 2:
+                continue
+            combo = QComboBox()
+            combo.addItems(names)
+            combo.setCurrentText(self._pseudo_files[element])
+            combo.currentTextChanged.connect(
+                lambda name, element=element: self._choose_pseudo(element, name)
+            )
+            self.pseudo_choice_form.addRow(f"{element}:", combo)
+            self.pseudo_choice_combos[element] = combo
+        self.pseudo_choice_widget.setVisible(bool(self.pseudo_choice_combos))
+
+    def _choose_pseudo(self, element: str, name: str) -> None:
+        self._pseudo_files[element] = name
+        self._show_pseudo_status()
+        self.update_preview()
+
+    def _show_pseudo_status(self) -> None:
+        self.pseudo_status_label.setText(
+            ", ".join(f"{element} -> {name}" for element, name in self._pseudo_files.items())
+        )
+
+    def _on_pattern_changed(self, pattern: str) -> None:
+        """Take the files the new pattern names; keep the others."""
+        if self._pseudo_files and not self._updating:
+            available = pseudos.scan_folder(self.pseudo_search_edit.text().strip())
+            for element in self._pseudo_files:
+                wanted = writer.pseudo_filename(element, pattern).lower()
+                for name in available.get(element, []):
+                    if name.lower() == wanted:
+                        self._pseudo_files[element] = name
+                        if element in self.pseudo_choice_combos:
+                            self.pseudo_choice_combos[element].setCurrentText(name)
+            self._show_pseudo_status()
+        self.update_preview()
+
+    def _pseudo_destination(self) -> str:
+        """pseudo_dir as pw.x will see it: relative to the folder of the input."""
+        destination = self.pseudo_dir_edit.text().strip() or "./pseudo"
+        if os.path.isabs(destination):
+            return destination
+        if self._saved_path:
+            base = os.path.dirname(os.path.abspath(self._saved_path))
+        else:
+            base = QFileDialog.getExistingDirectory(
+                self, f"Folder of the input ({destination} is looked up from there)"
+            )
+        return os.path.normpath(os.path.join(base, destination)) if base else ""
+
     def copy_pseudos(self) -> None:
         if not self._pseudo_files:
             QMessageBox.information(
@@ -895,7 +1017,12 @@ class QeInputDialog(QDialog):
             )
             return
         source = self.pseudo_search_edit.text().strip()
-        destination = self.pseudo_dir_edit.text().strip() or "./pseudo"
+        if not os.path.isdir(source):
+            QMessageBox.critical(self, PLUGIN_NAME, f"Pseudopotential folder not found:\n{source}")
+            return
+        destination = self._pseudo_destination()
+        if not destination:
+            return
         try:
             copied = pseudos.copy_into(self._pseudo_files, source, destination)
         except (OSError, ValueError) as exc:
@@ -907,7 +1034,26 @@ class QeInputDialog(QDialog):
             f"Copied {len(copied)} pseudopotential file(s) into\n{os.path.abspath(destination)}",
         )
 
+    def note_kept_settings(self) -> None:
+        """The document was replaced and this open dialog keeps what was set for the old one."""
+        settings = self.read_settings()
+        defaults = {**writer.default_settings(), **workflow.WORKFLOW_DEFAULTS}
+        self._settings_kept = any(
+            settings[key] != value for key, value in defaults.items() if key in settings
+        )
+
+    def _use_default_settings(self, _link: str = "") -> None:
+        self.apply_settings({})
+        if self.mark_modified is not None:
+            self.mark_modified()
+
     def _show_warnings(self, messages) -> None:
+        if self._settings_kept:
+            messages = [
+                "These settings (prefix, cutoffs, extra cards, ...) were kept from the project "
+                "that was open before. <a href='defaults'>Use the defaults</a>",
+                *messages,
+            ]
         if not messages:
             self.warning_label.setVisible(False)
             self.warning_label.clear()
@@ -989,11 +1135,22 @@ class QeInputDialog(QDialog):
         self._saved_path = path
         self._saved_content = content
         self._saved_extra_paths = []
+        self._settings_kept = False
         if announce:
             QMessageBox.information(
                 self, "Quantum ESPRESSO Input Generator", f"Wrote\n{os.path.abspath(path)}"
             )
         return path
+
+    def _confirm(self, question: str) -> bool:
+        answer = QMessageBox.question(
+            self,
+            PLUGIN_NAME,
+            question,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     def _write_workflow(self, settings, announce: bool) -> Optional[str]:
         """Write the run script and every input beside it. The script's path, or None."""
@@ -1010,7 +1167,23 @@ class QeInputDialog(QDialog):
         )
         if not path:
             return None
+        elements = [element for element, _ in writer.sorted_by_species(self._cell)[1]]
+        unscanned = [element for element in elements if element not in self._pseudo_files]
+        if settings.get("wf_send_upf") and unscanned and not self._confirm(
+            f"No UPF file is chosen for {', '.join(unscanned)}, so none is copied or sent, and "
+            "pseudo_dir is './'. Press Scan on the Control tab first, or put the files beside the "
+            "inputs yourself.\n\nWrite the workflow anyway?"
+        ):
+            return None
         folder = os.path.dirname(os.path.abspath(path))
+        # The file dialog has asked about the script only.
+        changed = [item.name for item in files[1:] if _differs(os.path.join(folder, item.name), item.content)]
+        if changed and not self._confirm(
+            "These inputs exist already and were changed since, or belong to another run:\n\n"
+            + "\n".join(changed)
+            + "\n\nOverwrite them?"
+        ):
+            return None
         written = []
         try:
             for index, item in enumerate(files):
@@ -1040,6 +1213,7 @@ class QeInputDialog(QDialog):
         self._saved_path = path
         self._saved_content = workflow.preview(files)
         self._saved_extra_paths = written[1:] + upfs
+        self._settings_kept = False
         if announce:
             names = "\n".join(os.path.basename(item) for item in written)
             QMessageBox.information(
@@ -1051,8 +1225,20 @@ class QeInputDialog(QDialog):
         return path
 
 
-def _to_float(text, default):
+def _differs(path: str, content: str) -> bool:
+    """True when a file is there and holds something else."""
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read() != content
+    except (OSError, UnicodeDecodeError):
+        return True
+
+
+def _to_float(text):
+    """The number typed, or the text itself, which the writer refuses with a message."""
     try:
         return float(str(text).replace("d", "e").replace("D", "e"))
     except (TypeError, ValueError):
-        return default
+        return text
