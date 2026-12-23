@@ -287,8 +287,14 @@ class QeInputDialog(QDialog):
         self.charge_spin.setRange(-9999.0, 9999.0)
         self.charge_spin.setSingleStep(1.0)
         self.charge_spin.setDecimals(2)
+        # First of its slots: update_preview would put the drawn charge back.
+        self.charge_spin.valueChanged.connect(self._on_charge_edited)
         form.addRow("tot_charge:", self.charge_spin)
-        self.auto_charge_check = QCheckBox("Read the charge from the molecule")
+        self.auto_charge_check = QCheckBox("Read the charge and spin from the molecule")
+        self.auto_charge_check.setToolTip(
+            "Sets tot_charge and, for unpaired electrons, nspin = 2 as drawn. A crystal is "
+            "neutral. Changing one of them by hand turns this off."
+        )
         form.addRow("", self.auto_charge_check)
         outer.addWidget(box)
 
@@ -874,7 +880,13 @@ class QeInputDialog(QDialog):
 
     def _on_nspin_toggled(self, _checked) -> None:
         if not self._updating:
+            if self._nspin_from_molecule:
+                self.auto_charge_check.setChecked(False)
             self._nspin_from_molecule = False
+
+    def _on_charge_edited(self, _value) -> None:
+        if not self._updating:
+            self.auto_charge_check.setChecked(False)
 
     def _drawn_charge_and_multiplicity(self):
         """(charge, multiplicity) of the drawn molecule in the cell, or None."""
@@ -892,7 +904,7 @@ class QeInputDialog(QDialog):
             return []
         charge, multiplicity = drawn
         typed = writer.typed_system(settings)
-        hint = "Tick 'Read the charge from the molecule' on the System tab to use it."
+        hint = "Tick 'Read the charge and spin from the molecule' on the System tab to use it."
         messages = []
         written = typed.get("tot_charge", settings["tot_charge"])
         if charge and "tot_charge" not in typed and abs(written - charge) > 1e-9:
