@@ -327,6 +327,12 @@ def isolated_in_input(settings: Dict) -> Tuple[str, str]:
     return isolated, typed.get("esm_bc", "bc1") if isolated == "esm" else ""
 
 
+def d3_in_input(settings: Dict) -> bool:
+    """True when pw.x reads vdw_corr = grimme-d3, under any name it has for it."""
+    vdw = typed_system(settings).get("vdw_corr", settings.get("vdw") or "")
+    return str(vdw).lower() in ("grimme-d3", "dft-d3")
+
+
 def is_noncollinear(settings: Dict) -> bool:
     """True when noncolin is typed in &SYSTEM; each band then holds one electron."""
     return typed_system(settings).get("noncolin", "").lower().lstrip(".").startswith("t")

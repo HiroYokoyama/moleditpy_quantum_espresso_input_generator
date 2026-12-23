@@ -438,8 +438,44 @@ def test_phonon_runs_that_stop_are_flagged():
 
     assert "stops with occupations = 'tetrahedra'" in notes(occupations="tetrahedra")
     assert "stops with occupations" not in notes(occupations="tetrahedra_opt")
-    assert "D3 Hessian" in notes(vdw="grimme-d3")
-    assert "D3 Hessian" not in notes(vdw="grimme-d2")
+    assert "7.2 or later" in notes(vdw="grimme-d3")
+    assert "D3" not in notes(vdw="grimme-d2")
+    typed = {"SYSTEM": "vdw_corr = 'DFT-D3'\ndftd3_threebody = .true."}
+    assert "d3hess.x stops" in notes(extra_namelists=typed)
+
+
+@pytest.mark.parametrize("dispersion", [False, True])
+def test_d3_phonons_get_a_hessian_step_before_ph(dispersion):
+    settings = {"vdw": "grimme-d3", "wf_optimize": "relax", "wf_phonon_gamma": True, "wf_phonon_dispersion": dispersion}
+    _, text = _files(settings)
+    for step in ("relax", "scf"):
+        assert text[f"pwscf.{step}.in"].count("dftd3_threebody = .false.") == 1
+    hessian = text["pwscf.d3hess.in"]
+    assert "outdir" in hessian and "prefix" in hessian
+    # The cheap Hessian of one cell is only good for q = 0.
+    assert ("q_gamma" in hessian) is not dispersion
+    script = text["run_pwscf.sh"]
+    order = [script.index(f"run pwscf.{s}.in") for s in ("scf", "d3hess", "phG")]
+    assert order == sorted(order)
+    assert 'D3HESS="$MPI d3hess.x"' in script
+
+
+@pytest.mark.parametrize("settings", [
+    {"vdw": "grimme-d3", "wf_bands": True}, {"vdw": "grimme-d2", "wf_phonon_gamma": True},
+    {"vdw": "grimme-d3", "wf_phonon_gamma": True, "extra_system": "vdw_corr = 'grimme-d2'"},
+])
+def test_other_workflows_keep_the_d3_defaults(settings):
+    _, text = _files(settings)
+    assert "pwscf.d3hess.in" not in text
+    assert "threebody" not in "".join(text.values())
+
+
+def test_typed_d3_keywords_are_kept():
+    typed = "vdw_corr = 'grimme-d3'\ndftd3_version = 4\ndftd3_threebody = .FALSE."
+    _, text = _files({"wf_phonon_gamma": True, "extra_system": typed})
+    scf = text["pwscf.scf.in"]
+    assert scf.count("dftd3_threebody") == scf.count("dftd3_version") == 1
+    assert "pwscf.d3hess.in" in text
 
 
 def _monolayer():
