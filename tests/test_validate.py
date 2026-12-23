@@ -233,3 +233,21 @@ def test_spin_polarisation_with_a_moment_is_not_flagged(bulk_cell):
 
 def test_scan_warns_about_libxc(bulk_cell):
     assert "libxc" in joined(writer.validate(bulk_cell, {"functional": "SCAN", "kmesh": [8, 8, 8]}))
+
+
+def test_esm_reports_the_shift_and_a_boundary_that_does_nothing(slab_cell):
+    settings = {"assume_isolated": "esm", "kmesh": [8, 8, 1]}
+    assert "middle of the slab at z = 0" in joined(writer.validate(slab_cell, settings))
+    settings["extra_namelists"] = {"SYSTEM": "esm_bc = 'pbc'"}
+    messages = joined(writer.validate(slab_cell, settings))
+    assert "has no effect" in messages
+    assert "z = 0" not in messages
+
+
+def test_esm_reports_a_tilted_cell(slab_cell):
+    from dataclasses import replace
+
+    settings = {"assume_isolated": "esm", "kmesh": [8, 8, 1]}
+    assert "tilted" not in joined(writer.validate(slab_cell, settings))
+    tilted = replace(slab_cell, lattice=cm.cell_vectors((4.0, 4.0, 20.0), (80.0, 90.0, 90.0)))
+    assert "tilted" in joined(writer.validate(tilted, settings))

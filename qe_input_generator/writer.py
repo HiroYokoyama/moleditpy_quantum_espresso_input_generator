@@ -300,6 +300,29 @@ def assume_isolated_keyword(settings: Dict) -> str:
     return choice
 
 
+def _isolated_in_input(settings: Dict) -> Tuple[str, str]:
+    """(assume_isolated, esm_bc) as pw.x reads them, typed keywords included."""
+    typed = {
+        _key_name(key): value.strip("'\" ")
+        for key, value in parse_keywords(extra_keywords(settings, "SYSTEM"))[0]
+    }
+    isolated = typed.get("assume_isolated", assume_isolated_keyword(settings))
+    # pw.x's own default, 'pbc', is a periodic calculation without ESM.
+    return isolated, typed.get("esm_bc", "bc1") if isolated == "esm" else ""
+
+
+def _esm_shift(cell: Cell, settings: Dict) -> float:
+    """Fraction of c that brings the slab's middle to z = 0, where ESM expects it."""
+    if _isolated_in_input(settings)[1] in ("", "pbc"):
+        return 0.0
+    heights = sorted(float(atom.fract[2]) % 1.0 for atom in cell.atoms)
+    gaps = [upper - lower for lower, upper in zip(heights, heights[1:] + [heights[0] + 1.0])]
+    widest = max(range(len(gaps)), key=gaps.__getitem__)
+    middle = heights[widest] + gaps[widest] / 2.0 + 0.5  # opposite to the vacuum's middle
+    shift = round(middle) - middle
+    return shift if abs(shift) > 1e-6 else 0.0
+
+
 def _needs_ions(calculation: str) -> bool:
     return calculation in ("relax", "vc-relax", "md", "vc-md")
 
@@ -368,6 +391,8 @@ def build_system(cell: Cell, settings: Dict) -> str:
     isolated = assume_isolated_keyword(settings)
     if isolated:
         entries.append(("assume_isolated", isolated))
+    if _isolated_in_input(settings)[1]:
+        entries.append(("esm_bc", "bc1"))
 
     nbnd = int(settings.get("nbnd", 0) or 0)
     if nbnd > 0:
@@ -429,7 +454,9 @@ def build_cell_namelist(settings: Dict) -> str:
             ("cell_dynamics", "bfgs" if settings.get("calculation") == "vc-relax" else "pr"),
             ("press", float(settings.get("press", 0.0))),
             ("press_conv_thr", 0.5),
-        ],
+        ]
+        # Both need c to stay as it is.
+        + ([("cell_dofree", "2Dxy")] if _isolated_in_input(settings)[0] in ("esm", "2D") else []),
         extra_keywords(settings, "CELL"),
     )
 
@@ -457,8 +484,17 @@ def build_atomic_positions(cell: Cell, settings: Dict) -> str:
     crystal = settings.get("position_units", POSITION_UNITS[0]).startswith("crystal")
     lines = ["ATOMIC_POSITIONS " + ("crystal" if crystal else "angstrom")]
     atoms, _ = sorted_by_species(cell)
+    shift = _esm_shift(cell, settings)
     for atom in atoms:
         values = atom.fract if crystal else atom.cart
+        if shift:
+            height = float(atom.fract[2]) + shift
+            height -= round(height)
+            moved = height - float(atom.fract[2])
+            values = [
+                float(value) + moved * float(step)
+                for value, step in zip(values, (0.0, 0.0, 1.0) if crystal else cell.lattice[2])
+            ]
         lines.append(
             "  {:<3} {: >16.10f} {: >16.10f} {: >16.10f}".format(
                 atom.element, *[float(v) for v in values]
@@ -656,6 +692,25 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
             f"assume_isolated = '{isolated}' expects a slab with vacuum along c; this cell "
             "does not look like one."
         )
+
+    boundary = _isolated_in_input(settings)[1]
+    if boundary == "pbc":
+        messages.append(
+            "esm_bc = 'pbc' is a regular periodic calculation: assume_isolated = 'esm' then has "
+            "no effect. Use bc1 (vacuum-slab-vacuum), bc2 or bc3."
+        )
+    elif boundary:
+        a, b, c = cell.lattice
+        if max(abs(float(v)) for v in (a[2], b[2], c[0], c[1])) > 1e-4:
+            messages.append(
+                "assume_isolated = 'esm' needs c along z and perpendicular to a and b; this cell "
+                "is tilted. Use a cell with c normal to the surface."
+            )
+        if _esm_shift(cell, settings) and "ATOMIC_POSITIONS" not in user_cards(settings):
+            messages.append(
+                "The atoms are written shifted along c, with the middle of the slab at z = 0 as "
+                "assume_isolated = 'esm' requires."
+            )
 
     missing = missing_pseudos(cell, settings)
     if missing:
