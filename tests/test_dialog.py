@@ -849,3 +849,18 @@ def test_sending_upf_files_without_a_scan_asks_first(dialog, workflow_job):
     assert workflow_job.save() is None
     assert not list(workflow_job.folder.iterdir())
     assert "No UPF file is chosen for" in workflow_job.questions[0]
+
+
+def test_the_dielectric_function_step(dialog):
+    assert not dialog.wf_eps_wmax_spin.isEnabled()
+    dialog.wf_epsilon_check.setChecked(True)
+    assert dialog.wf_eps_wmax_spin.isEnabled() and dialog.wf_factor_spin.isEnabled()
+    dialog.wf_eps_wmax_spin.setValue(12.0)
+    dialog.wf_eps_smear_spin.setValue(0.2)
+    text = " ".join(dialog.preview.toPlainText().split())
+    assert "wmax = 12 " in text and "intersmear = 0.2 " in text
+    assert "epsilon.x" in dialog.wf_steps_label.text()
+    settings = dialog.read_settings()
+    assert settings["wf_epsilon"] is True and settings["wf_eps_wmax"] == 12.0
+    dialog.apply_settings({**settings, "wf_epsilon": False, "wf_eps_smear": 0.3})
+    assert not dialog.wf_epsilon_check.isChecked() and dialog.wf_eps_smear_spin.value() == 0.3

@@ -10,6 +10,7 @@ script, rather than as separate jobs that would each get their own directory:
                                  (after d3hess.x when the run uses grimme-d3)
                               -> [bands -> bands.x]
                               -> [nscf -> dos.x, projwfc.x]
+                              -> [nscf on the full k mesh -> epsilon.x]
 
 Phonons come straight after the scf, before a bands or nscf run replaces its
 wavefunctions. After an optimisation the script copies the final
@@ -30,7 +31,7 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-from . import kpath
+from . import kpath, pseudos
 from .cell_model import Cell, looks_like_slab, translation_symmetries
 from .writer import (
     build_input,
@@ -61,6 +62,9 @@ WORKFLOW_DEFAULTS: Dict[str, object] = {
     "wf_pdos": False,
     "wf_phonon_gamma": False,
     "wf_phonon_dispersion": False,
+    "wf_epsilon": False,
+    "wf_eps_wmax": 30.0,
+    "wf_eps_smear": 0.136,
     "wf_path_points": 120,
     "wf_nscf_factor": 2,
     "wf_qmesh": [4, 4, 4],
@@ -99,7 +103,14 @@ def is_workflow(settings: Optional[Dict]) -> bool:
     opts = options(settings)
     return opts["wf_optimize"] != "None" or any(
         opts[key]
-        for key in ("wf_bands", "wf_dos", "wf_pdos", "wf_phonon_gamma", "wf_phonon_dispersion")
+        for key in (
+            "wf_bands",
+            "wf_dos",
+            "wf_pdos",
+            "wf_phonon_gamma",
+            "wf_phonon_dispersion",
+            "wf_epsilon",
+        )
     )
 
 
@@ -161,6 +172,28 @@ def _nscf_mesh(cell: Cell, settings: Dict, factor: int) -> List[int]:
         else:
             out.append(max(1, int(value)) * max(1, int(factor)))
     return out
+
+
+def _nscf_shift(cell: Cell, settings: Dict) -> List[int]:
+    if settings.get("kpoint_mode") == "Automatic (spacing)":
+        return [0, 0, 0]
+    shift = [int(v) for v in settings.get("kshift", [0, 0, 0])]
+    if looks_like_slab(cell) and settings.get("slab_kpoints_c1", True):
+        shift[2] = 0
+    return shift
+
+
+def _energy_grid(opts: Dict, metal: bool) -> List[Tuple[str, str]]:
+    """The &ENERGY_GRID entries of epsilon.x: steps of 0.05 eV, or finer for a small broadening."""
+    top = max(0.1, float(opts["wf_eps_wmax"]))
+    smear = max(0.001, float(opts["wf_eps_smear"]))
+    steps = max(1, round(top / min(0.05, smear / 2)))
+    entries = [("smeartype", "'gauss'"), ("intersmear", f"{smear:g}")]
+    if metal:
+        # The intraband term divides by zero at 0 eV, and at any energy with its default broadening.
+        entries += [("intrasmear", f"{smear:g}"), ("wmin", f"{top / steps:.8g}")]
+        return entries + [("wmax", f"{top:g}"), ("nw", str(steps))]
+    return entries + [("wmin", "0.0"), ("wmax", f"{top:g}"), ("nw", str(steps + 1))]
 
 
 def _namelist(name: str, entries: List[Tuple[str, str]]) -> str:
@@ -253,6 +286,8 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
             notes.append(
                 f"Phonons need a tight scf: the workflow's scf uses conv_thr = {PHONON_CONV_THR:g}."
             )
+    if opts["wf_epsilon"]:
+        notes += _epsilon_warnings(settings)
     if opts["wf_optimize"] != "None":
         notes.append(
             f"The {opts['wf_optimize']} output's final structure is copied into every later "
@@ -267,6 +302,33 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
                 f"{', '.join(missing)}, so none is copied. Press Scan on the Control tab, or put "
                 "the files beside the inputs yourself."
             )
+    return notes
+
+
+def _epsilon_warnings(settings: Dict) -> List[str]:
+    notes: List[str] = []
+    folder = str(settings.get("pseudo_search_dir") or "")
+    augmented = pseudos.augmented_files(settings.get("pseudo_files") or {}, folder)
+    if augmented:
+        notes.append(
+            f"epsilon.x of Quantum ESPRESSO 7.5 and earlier stops with ultrasoft and PAW files "
+            f"({', '.join(augmented)}). Choose norm-conserving ones."
+        )
+    if settings.get("kpoint_mode") == "Gamma point only" and "K_POINTS" not in user_cards(settings):
+        notes.append(
+            "The scf is written with a 1x1x1 automatic mesh, the same point as K_POINTS gamma, "
+            "for the epsilon.x step."
+        )
+    if occupations_in_input(settings) != "fixed":
+        notes.append(
+            "Without fixed occupations epsilon.x treats the system as a metal and adds the "
+            "intraband term. Set occupations = fixed for an insulator or a molecule."
+        )
+    if _user_sets_nbnd(settings):
+        notes.append(
+            "epsilon.x counts only transitions into the bands of its nscf run, and needs empty "
+            "ones: check that nbnd is well above the occupied bands."
+        )
     return notes
 
 
@@ -323,9 +385,9 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
     scf = {"calculation": "scf"}
     if phonons:
         scf["conv_thr"] = min(threshold(settings, "conv_thr", 1e-8), PHONON_CONV_THR)
-        if settings.get("kpoint_mode") == "Gamma point only":
-            # ph.x refuses the data of a K_POINTS gamma run; this is the same point.
-            scf.update({"kpoint_mode": "Automatic mesh", "kmesh": [1, 1, 1], "kshift": [0, 0, 0]})
+    if (phonons or opts["wf_epsilon"]) and settings.get("kpoint_mode") == "Gamma point only":
+        # ph.x and epsilon.x cannot use the data of a K_POINTS gamma run; this is the same point.
+        scf.update({"kpoint_mode": "Automatic mesh", "kmesh": [1, 1, 1], "kshift": [0, 0, 0]})
     pw("scf", scf, "pw.x scf: self-consistent charge density")
 
     if d3_phonons:
@@ -479,11 +541,6 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
 
     if nscf_needed:
         mesh = _nscf_mesh(cell, settings, int(opts["wf_nscf_factor"]))
-        shift = [int(v) for v in settings.get("kshift", [0, 0, 0])]
-        if settings.get("kpoint_mode") == "Automatic (spacing)":
-            shift = [0, 0, 0]
-        elif looks_like_slab(cell) and settings.get("slab_kpoints_c1", True):
-            shift[2] = 0
         pw(
             "nscf",
             {
@@ -492,7 +549,7 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
                 "occupations": "tetrahedra_opt",
                 "kpoint_mode": "Automatic mesh",
                 "kmesh": mesh,
-                "kshift": shift,
+                "kshift": _nscf_shift(cell, settings),
                 "slab_kpoints_c1": False,
                 "extra_cards": base_cards,
             },
@@ -529,6 +586,37 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
                 ),
                 "projwfc.x: DOS projected on atoms and orbitals",
             )
+
+    if opts["wf_epsilon"]:
+        if settings.get("kpoint_mode") == "Gamma point only":
+            mesh, shift = [1, 1, 1], [0, 0, 0]
+        else:
+            mesh = _nscf_mesh(cell, settings, int(opts["wf_nscf_factor"]))
+            shift = _nscf_shift(cell, settings)
+        count = mesh[0] * mesh[1] * mesh[2]
+        pw(
+            "epsnscf",
+            {
+                **quiet,
+                "calculation": "nscf",
+                "kpoint_mode": "Automatic mesh",
+                "kmesh": mesh,
+                "kshift": shift,
+                "slab_kpoints_c1": False,
+                "full_kpoint_grid": True,
+                "extra_cards": base_cards,
+            },
+            f"pw.x nscf: all {count} k points of a {mesh[0]}x{mesh[1]}x{mesh[2]} mesh, for epsilon.x",
+            needs_nbnd=True,
+        )
+        metal = occupations_in_input(settings) != "fixed"
+        inputpp = [("prefix", _q(prefix)), ("outdir", _q(outdir)), ("calculation", "'eps'")]
+        other(
+            "eps",
+            "EPSILON",
+            _namelist("INPUTPP", inputpp) + "\n" + _namelist("ENERGY_GRID", _energy_grid(opts, metal)),
+            "epsilon.x: dielectric function of independent particles",
+        )
 
     script = _script(settings, opts, steps, optimize, nbnd_targets)
     return [WorkflowFile(script_name(settings), script)] + files
@@ -573,6 +661,7 @@ def _script(settings, opts, steps: List[Step], optimize: str, nbnd_targets: List
         "BANDSX": 'BANDSX="$MPI bands.x"',
         "DOSX": 'DOSX="dos.x"',
         "PROJWFC": 'PROJWFC="$MPI projwfc.x"',
+        "EPSILON": 'EPSILON="$MPI epsilon.x"',
     }
     lines += [commands[key] for key in commands if key in used]
     lines += [
@@ -642,7 +731,7 @@ def _script(settings, opts, steps: List[Step], optimize: str, nbnd_targets: List
                 lines.append(f"take_geometry {step.output} {target}")
         if step.input == f"{prefix}.scf.in" and nbnd_targets:
             lines.append(f"NBND=$(count_bands {step.output})")
-            lines.append('echo "nbnd = $NBND for the band and DOS runs"')
+            lines.append('echo "nbnd = $NBND for the bands and nscf runs"')
             for target in nbnd_targets:
                 lines.append(
                     f'sed "s/{NBND_PLACEHOLDER}/$NBND/" {target} > {target}.tmp && mv {target}.tmp {target}'

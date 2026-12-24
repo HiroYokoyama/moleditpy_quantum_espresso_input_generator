@@ -411,12 +411,19 @@ class QeInputDialog(QDialog):
         self.wf_bands_check = QCheckBox("Band structure (pw.x bands, bands.x)")
         self.wf_dos_check = QCheckBox("DOS (pw.x nscf, dos.x)")
         self.wf_pdos_check = QCheckBox("Projected DOS (pw.x nscf, projwfc.x)")
+        self.wf_epsilon_check = QCheckBox("Dielectric function (pw.x nscf, epsilon.x)")
+        self.wf_epsilon_check.setToolTip(
+            "Real and imaginary \u03b5 against the photon energy, from independent-particle "
+            "transitions. The nscf run keeps every k point of the mesh (nosym, noinv), so it "
+            "costs more than the one for the DOS."
+        )
         for check in (
             self.wf_phonon_gamma_check,
             self.wf_phonon_disp_check,
             self.wf_bands_check,
             self.wf_dos_check,
             self.wf_pdos_check,
+            self.wf_epsilon_check,
         ):
             form.addRow("", check)
         outer.addWidget(steps)
@@ -435,6 +442,22 @@ class QeInputDialog(QDialog):
         self.wf_factor_spin.setPrefix("\u00d7 ")
         self.wf_factor_spin.setToolTip("The nscf mesh is the scf mesh times this.")
         opt_form.addRow("nscf mesh:", self.wf_factor_spin)
+        self.wf_eps_wmax_spin = QDoubleSpinBox()
+        self.wf_eps_wmax_spin.setRange(1.0, 500.0)
+        self.wf_eps_wmax_spin.setDecimals(1)
+        self.wf_eps_wmax_spin.setSuffix(" eV")
+        self.wf_eps_wmax_spin.setToolTip(
+            "Highest photon energy (wmax). Transitions to states above the nscf bands are not "
+            "counted; set nbnd on the System tab for a wide range."
+        )
+        opt_form.addRow("\u03b5 up to:", self.wf_eps_wmax_spin)
+        self.wf_eps_smear_spin = QDoubleSpinBox()
+        self.wf_eps_smear_spin.setRange(0.01, 5.0)
+        self.wf_eps_smear_spin.setDecimals(3)
+        self.wf_eps_smear_spin.setSingleStep(0.05)
+        self.wf_eps_smear_spin.setSuffix(" eV")
+        self.wf_eps_smear_spin.setToolTip("Broadening of the transitions (intersmear).")
+        opt_form.addRow("\u03b5 broadening:", self.wf_eps_smear_spin)
         qrow = QWidget()
         qlay = QHBoxLayout(qrow)
         qlay.setContentsMargins(0, 0, 0, 0)
@@ -477,10 +500,17 @@ class QeInputDialog(QDialog):
             self.wf_bands_check,
             self.wf_dos_check,
             self.wf_pdos_check,
+            self.wf_epsilon_check,
             self.wf_send_upf_check,
         ):
             check.toggled.connect(self.update_preview)
-        for spin in [self.wf_points_spin, self.wf_factor_spin, self.wf_np_spin] + self.wf_qmesh_spins:
+        for spin in [
+            self.wf_points_spin,
+            self.wf_factor_spin,
+            self.wf_np_spin,
+            self.wf_eps_wmax_spin,
+            self.wf_eps_smear_spin,
+        ] + self.wf_qmesh_spins:
             spin.valueChanged.connect(self.update_preview)
         return tab
 
@@ -638,6 +668,9 @@ class QeInputDialog(QDialog):
             self.wf_bands_check.setChecked(bool(wf["wf_bands"]))
             self.wf_dos_check.setChecked(bool(wf["wf_dos"]))
             self.wf_pdos_check.setChecked(bool(wf["wf_pdos"]))
+            self.wf_epsilon_check.setChecked(bool(wf["wf_epsilon"]))
+            self.wf_eps_wmax_spin.setValue(float(wf["wf_eps_wmax"]))
+            self.wf_eps_smear_spin.setValue(float(wf["wf_eps_smear"]))
             self.wf_phonon_gamma_check.setChecked(bool(wf["wf_phonon_gamma"]))
             self.wf_phonon_disp_check.setChecked(bool(wf["wf_phonon_dispersion"]))
             self.wf_points_spin.setValue(int(wf["wf_path_points"]))
@@ -710,6 +743,9 @@ class QeInputDialog(QDialog):
                 "wf_bands": self.wf_bands_check.isChecked(),
                 "wf_dos": self.wf_dos_check.isChecked(),
                 "wf_pdos": self.wf_pdos_check.isChecked(),
+                "wf_epsilon": self.wf_epsilon_check.isChecked(),
+                "wf_eps_wmax": self.wf_eps_wmax_spin.value(),
+                "wf_eps_smear": self.wf_eps_smear_spin.value(),
                 "wf_phonon_gamma": self.wf_phonon_gamma_check.isChecked(),
                 "wf_phonon_dispersion": self.wf_phonon_disp_check.isChecked(),
                 "wf_path_points": self.wf_points_spin.value(),
@@ -835,7 +871,12 @@ class QeInputDialog(QDialog):
             self.wf_path_label.setText(f"{path.lattice}: {path.text()}{tag}")
         self.wf_path_label.setEnabled(wants_path)
         self.wf_points_spin.setEnabled(wants_path)
-        self.wf_factor_spin.setEnabled(self.wf_dos_check.isChecked() or self.wf_pdos_check.isChecked())
+        wants_epsilon = self.wf_epsilon_check.isChecked()
+        self.wf_factor_spin.setEnabled(
+            self.wf_dos_check.isChecked() or self.wf_pdos_check.isChecked() or wants_epsilon
+        )
+        self.wf_eps_wmax_spin.setEnabled(wants_epsilon)
+        self.wf_eps_smear_spin.setEnabled(wants_epsilon)
         for spin in self.wf_qmesh_spins:
             spin.setEnabled(self.wf_phonon_disp_check.isChecked())
         if not is_workflow:

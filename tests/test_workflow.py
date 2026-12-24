@@ -329,7 +329,7 @@ def _run_script(tmp_path, settings, env_extra=None):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     programs = {"mpirun": '#!/bin/bash\nshift 2\nexec "$@"\n', "pw.x": _FAKE_PW}
-    for name in ("ph.x", "dynmat.x", "q2r.x", "matdyn.x", "bands.x", "dos.x", "projwfc.x"):
+    for name in ("ph.x", "dynmat.x", "q2r.x", "matdyn.x", "bands.x", "dos.x", "projwfc.x", "epsilon.x"):
         programs[name] = f'#!/bin/bash\necho "{name} $2"\necho "   JOB DONE."\n'
     for name, body in programs.items():
         target = bin_dir / name
@@ -550,3 +550,106 @@ def test_sending_upf_files_that_were_not_scanned_is_flagged():
     assert any("no UPF file is chosen for Si" in n for n in workflow.warnings(_si(), settings))
     settings["pseudo_files"] = {"Si": "Si.UPF"}
     assert not any("UPF" in n for n in workflow.warnings(_si(), settings))
+
+
+# -- dielectric function ----------------------------------------------------
+
+EPSILON = {"prefix": "si", "wf_epsilon": True, "occupations": "fixed", "kmesh": [4, 4, 4]}
+
+
+def _numbers(text):
+    grid = text[text.index("&ENERGY_GRID") :]
+    pairs = (line.split(" = ") for line in grid.splitlines() if " = " in line)
+    return {key: value for key, value in pairs}
+
+
+def test_the_dielectric_function_reads_an_nscf_run_on_the_full_mesh():
+    assert workflow.is_workflow({"wf_epsilon": True})
+    files, text = _files(EPSILON)
+    assert [item.name for item in files] == ["run_si.sh", "si.scf.in", "si.epsnscf.in", "si.eps.in"]
+    nscf = text["si.epsnscf.in"]
+    assert "calculation = 'nscf'" in nscf and "K_POINTS automatic\n8 8 8 0 0 0" in nscf
+    assert "nosym = .true." in nscf and "noinv = .true." in nscf
+    # Fixed occupations stay: epsilon.x takes anything else for a metal.
+    assert "occupations = 'fixed'" in nscf
+    assert f"nbnd = {workflow.NBND_PLACEHOLDER}" in nscf
+    for other in ("nosym", "noinv"):
+        assert other not in text["si.scf.in"]
+    eps = text["si.eps.in"]
+    assert eps.startswith("&INPUTPP\nprefix = 'si'") and "calculation = 'eps'" in eps
+    assert _numbers(eps) == {
+        "smeartype": "'gauss'", "intersmear": "0.136", "wmin": "0.0", "wmax": "30", "nw": "601",
+    }
+    script = text["run_si.sh"]
+    assert 'EPSILON="$MPI epsilon.x"' in script and "run si.eps.in si.eps.out $EPSILON" in script
+    assert "all 512 k points of a 8x8x8 mesh" in script
+
+
+def test_a_metal_gets_an_intraband_broadening_and_no_zero_energy():
+    _, text = _files({**EPSILON, "occupations": "smearing", "wf_eps_wmax": 10.0, "wf_eps_smear": 0.2})
+    grid = _numbers(text["si.eps.in"])
+    assert grid["intrasmear"] == grid["intersmear"] == "0.2"
+    assert float(grid["wmin"]) == pytest.approx(0.05) and grid["nw"] == "200"
+    assert "nosym" in text["si.epsnscf.in"] and "occupations = 'smearing'" in text["si.epsnscf.in"]
+
+
+def test_a_small_broadening_gets_a_finer_energy_grid():
+    _, text = _files({**EPSILON, "wf_eps_wmax": 10.0, "wf_eps_smear": 0.02})
+    assert _numbers(text["si.eps.in"])["nw"] == "1001"
+
+
+def test_the_dos_and_epsilon_steps_keep_their_own_nscf():
+    files, text = _files({**EPSILON, "wf_dos": True, "wf_bands": True})
+    names = [item.name for item in files]
+    assert names.index("si.dos.in") < names.index("si.epsnscf.in") < names.index("si.eps.in")
+    assert "nosym" not in text["si.nscf.in"] and "tetrahedra_opt" in text["si.nscf.in"]
+    assert "sed" in text["run_si.sh"] and text["run_si.sh"].count(workflow.NBND_PLACEHOLDER) == 3
+
+
+def test_epsilon_from_a_gamma_only_run_uses_an_automatic_mesh():
+    settings = {**EPSILON, "kpoint_mode": "Gamma point only"}
+    _, text = _files(settings)
+    for name in ("si.scf.in", "si.epsnscf.in"):
+        assert "K_POINTS automatic\n1 1 1 0 0 0" in text[name]
+    assert "1.0000d-08" in text["si.scf.in"]  # not tightened, as phonons need
+    assert any("1x1x1" in n for n in workflow.warnings(_si(), settings))
+
+
+def test_epsilon_of_a_slab_keeps_one_point_across_the_vacuum():
+    slab = _cell(np.diag([2.5, 4.3, 20.0]), [("B", (0, 0, 0.5)), ("N", (0.5, 0.5, 0.5))])
+    _, text = _files({**EPSILON, "kmesh": [6, 4, 3], "kshift": [1, 1, 1], "kpoint_mode": "Automatic mesh"}, slab)
+    assert "K_POINTS automatic\n12 8 1 1 1 0" in text["si.epsnscf.in"]
+
+
+def test_epsilon_notes():
+    assert workflow.warnings(_si(), EPSILON) == []
+    [note] = workflow.warnings(_si(), {**EPSILON, "occupations": "smearing"})
+    assert "as a metal" in note
+    [note] = workflow.warnings(_si(), {**EPSILON, "nbnd": 6})
+    assert "nbnd" in note
+
+
+@pytest.mark.parametrize(
+    "header, augmented",
+    [
+        ('<PP_HEADER\n  element="Si"\n  pseudo_type="NC"\n  relativistic="scalar"', False),
+        ('<PP_HEADER\n  element="Si"\n  pseudo_type="PAW"', True),
+        ('<PP_HEADER\n  element="Si"\n  pseudo_type="USPP"', True),
+        ("<PP_HEADER>\n   0   Version Number\n  Si   Element\n   NC   Norm - Conserving pseudopotential", False),
+        ("<PP_HEADER>\n   0   Version Number\n  Si   Element\n   US   Ultrasoft pseudopotential", True),
+        ("<PP_MESH", False),
+    ],
+)
+def test_ultrasoft_and_paw_files_are_flagged_for_epsilon(tmp_path, header, augmented):
+    (tmp_path / "Si.upf").write_text(header + "\n", encoding="utf-8")
+    settings = {**EPSILON, "pseudo_files": {"Si": "Si.upf"}, "pseudo_search_dir": str(tmp_path)}
+    notes = workflow.warnings(_si(), settings)
+    assert any("Si.upf" in n and "norm-conserving" in n for n in notes) is augmented
+
+
+def test_the_script_runs_epsilon_on_the_optimised_structure(tmp_path):
+    result, work = _run_script(tmp_path, {**EPSILON, "wf_optimize": "vc-relax"})
+    assert result.returncode == 0, result.stderr
+    nscf = (work / "si.epsnscf.in").read_text(encoding="utf-8")
+    assert "nbnd = 12" in nscf and "2.730000000" in nscf
+    assert (work / "si.eps.out").read_text(encoding="utf-8").startswith("epsilon.x si.eps.in")
