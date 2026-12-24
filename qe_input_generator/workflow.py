@@ -5,15 +5,18 @@ A workflow is an scf run with the steps that build on it, all reading the same
 they run as one job, one after another in one directory, driven by a bash
 script, rather than as separate jobs that would each get their own directory:
 
-    [relax | vc-relax] -> scf -> [ph.x at Gamma -> dynmat.x]
+    [relax | vc-relax] -> scf -> [pp.x: charge density, potential]
+                              -> [ph.x at Gamma -> dynmat.x]
                               -> [ph.x on a q grid -> q2r.x -> matdyn.x path + DOS]
                                  (after d3hess.x when the run uses grimme-d3)
+                              -> [nscf at Gamma -> pp.x: HOMO and LUMO]
                               -> [bands -> bands.x]
                               -> [nscf -> dos.x, projwfc.x]
                               -> [nscf on the full k mesh -> epsilon.x]
 
-Phonons come straight after the scf, before a bands or nscf run replaces its
-wavefunctions. After an optimisation the script copies the final
+A reaction path is a workflow of its own: [relax of both ends] -> neb.x.
+
+Phonons come before a bands or nscf run replaces the wavefunctions of the scf. After an optimisation the script copies the final
 CELL_PARAMETERS and ATOMIC_POSITIONS from its output into every later pw.x
 input, so the later steps run on the optimised structure. Bands and nscf runs
 need more bands than the scf; unless nbnd is set, the script counts the
@@ -31,9 +34,14 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-from . import kpath, pseudos
+import numpy as np
+
+from . import extra_steps, kpath, path_end, pseudos
 from .cell_model import Cell, looks_like_slab, translation_symmetries
 from .writer import (
+    _makov_payne_side,
+    POSITION_UNITS,
+    build_atomic_positions,
     build_input,
     d3_in_input,
     default_settings,
@@ -54,6 +62,21 @@ OPTIMIZE_CHOICES = ("None", "relax", "vc-relax")
 
 NBND_PLACEHOLDER = "@NBND@"
 
+#: The steps that build on an scf; each is one tick on the Workflow tab.
+STEP_KEYS = (
+    "wf_pp_density",
+    "wf_pp_potential",
+    "wf_pp_orbitals",
+    "wf_bands",
+    "wf_dos",
+    "wf_pdos",
+    "wf_phonon_gamma",
+    "wf_phonon_dispersion",
+    "wf_epsilon",
+)
+
+MIN_IMAGES = 4  # neb.x wants more than three, with both ends
+
 #: Settings keys of the workflow, with their defaults.
 WORKFLOW_DEFAULTS: Dict[str, object] = {
     "wf_optimize": "None",
@@ -63,6 +86,14 @@ WORKFLOW_DEFAULTS: Dict[str, object] = {
     "wf_phonon_gamma": False,
     "wf_phonon_dispersion": False,
     "wf_epsilon": False,
+    "wf_pp_density": False,
+    "wf_pp_potential": False,
+    "wf_pp_orbitals": False,
+    "wf_extra": "",
+    "wf_neb": False,
+    "wf_neb_end": "",
+    "wf_neb_images": 7,
+    "wf_neb_climb": True,
     "wf_eps_wmax": 30.0,
     "wf_eps_smear": 0.136,
     "wf_path_points": 120,
@@ -88,6 +119,7 @@ class Step:
     program: str  # script variable: PW, PH, ...
     note: str
     pw: bool = False
+    extra: bool = False  # typed by the user; program is then the command itself
 
 
 def options(settings: Optional[Dict]) -> Dict:
@@ -102,15 +134,8 @@ def is_workflow(settings: Optional[Dict]) -> bool:
     """True when anything beyond a single pw.x input is asked for."""
     opts = options(settings)
     return opts["wf_optimize"] != "None" or any(
-        opts[key]
-        for key in (
-            "wf_bands",
-            "wf_dos",
-            "wf_pdos",
-            "wf_phonon_gamma",
-            "wf_phonon_dispersion",
-            "wf_epsilon",
-        )
+        str(opts[key]).strip() if key == "wf_extra" else opts[key]
+        for key in STEP_KEYS + ("wf_neb", "wf_extra")
     )
 
 
@@ -209,6 +234,10 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
     if not is_workflow(settings):
         return []
     notes: List[str] = []
+    if opts["wf_neb"]:
+        return _neb_warnings(settings, opts) + _upf_warnings(cell, settings, opts)
+    if opts["wf_pp_orbitals"]:
+        notes += _orbital_warnings(settings)
     if opts["wf_bands"] or opts["wf_phonon_dispersion"]:
         path = kpath.path_for(cell)
         if not path.standard:
@@ -288,20 +317,65 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
             )
     if opts["wf_epsilon"]:
         notes += _epsilon_warnings(settings)
+    if str(opts["wf_extra"]).strip() and any(
+        opts[key]
+        for key in ("wf_pp_orbitals", "wf_bands", "wf_dos", "wf_pdos", "wf_epsilon")
+    ):
+        notes.append(
+            "The extra steps run last and read the data of the last pw.x run, which is a bands or "
+            "nscf run here. Make a workflow of their own for steps that need the scf's."
+        )
     if opts["wf_optimize"] != "None":
         notes.append(
             f"The {opts['wf_optimize']} output's final structure is copied into every later "
             "pw.x input when the script runs; k paths and meshes keep the starting cell's "
             "crystal coordinates."
         )
-    if opts["wf_send_upf"]:
-        missing = missing_pseudos(cell, {**settings, "pseudo_files": settings.get("pseudo_files") or {"": ""}})
-        if missing:
-            notes.append(
-                "pseudo_dir = './' is written, but no UPF file is chosen for "
-                f"{', '.join(missing)}, so none is copied. Press Scan on the Control tab, or put "
-                "the files beside the inputs yourself."
-            )
+    return notes + _upf_warnings(cell, settings, opts)
+
+
+def _upf_warnings(cell: Cell, settings: Dict, opts: Dict) -> List[str]:
+    if not opts["wf_send_upf"]:
+        return []
+    missing = missing_pseudos(cell, {**settings, "pseudo_files": settings.get("pseudo_files") or {"": ""}})
+    if not missing:
+        return []
+    return [
+        "pseudo_dir = './' is written, but no UPF file is chosen for "
+        f"{', '.join(missing)}, so none is copied. Press Scan on the Control tab, or put "
+        "the files beside the inputs yourself."
+    ]
+
+
+def _orbital_warnings(settings: Dict) -> List[str]:
+    notes = [
+        "The HOMO and the LUMO are taken at the Gamma point, counted from the electrons of the "
+        "scf. In a crystal the band edges may lie at another k point."
+    ]
+    if _user_sets_nbnd(settings):
+        notes.append("The LUMO needs an empty band: check that nbnd is above the occupied bands.")
+    return notes
+
+
+def _neb_warnings(settings: Dict, opts: Dict) -> List[str]:
+    notes = []
+    if opts["wf_optimize"] == "None":
+        notes.append(
+            "neb.x keeps both ends of the path fixed, so they have to be optimised structures. "
+            "Choose 'relax' under 'Optimise first' unless they already are."
+        )
+    else:
+        notes.append(
+            "Both ends are relaxed first, and the script copies their final positions into the "
+            "neb.x input."
+        )
+    if any(opts[key] for key in STEP_KEYS) or str(opts["wf_extra"]).strip():
+        notes.append("The reaction path is written alone; the other steps are left out.")
+    if "ATOMIC_POSITIONS" in user_cards(settings):
+        notes.append(
+            "The typed ATOMIC_POSITIONS card is used for the first image only. Its atoms have to "
+            "be in the order of the last image."
+        )
     return notes
 
 
@@ -345,6 +419,8 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
     outdir = str(settings.get("outdir") or "./out")
     if opts["wf_send_upf"]:
         settings["pseudo_dir"] = "./"
+    if opts["wf_neb"]:
+        return _build_neb(cell, settings, opts)
     phonons = bool(opts["wf_phonon_gamma"] or opts["wf_phonon_dispersion"])
     d3_phonons = phonons and d3_in_input(settings)
     if d3_phonons:
@@ -361,6 +437,7 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
     files: List[WorkflowFile] = []
     steps: List[Step] = []
     nbnd_targets: List[str] = []
+    band_targets: List[Tuple[str, str, str]] = []  # (pp.x input, homo | lumo, spin)
 
     def pw(step_name: str, overrides: Dict, note: str, needs_nbnd: bool = False) -> None:
         text = build_input(cell, {**settings, **overrides})
@@ -389,6 +466,25 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
         # ph.x and epsilon.x cannot use the data of a K_POINTS gamma run; this is the same point.
         scf.update({"kpoint_mode": "Automatic mesh", "kmesh": [1, 1, 1], "kshift": [0, 0, 0]})
     pw("scf", scf, "pw.x scf: self-consistent charge density")
+
+    def plot(name: str, number: int, note: str, entries: Tuple[Tuple[str, str], ...] = ()) -> None:
+        """One pp.x run: a quantity of the last pw.x run on the FFT grid, as a cube file."""
+        inputpp = [
+            ("prefix", _q(prefix)),
+            ("outdir", _q(outdir)),
+            ("filplot", _q(f"{outdir.rstrip('/')}/{prefix}.{name}")),
+            ("plot_num", str(number)),
+        ]
+        cube = [("iflag", "3"), ("output_format", "6"), ("fileout", _q(f"{prefix}.{name}.cube"))]
+        text = _namelist("INPUTPP", inputpp + list(entries)) + "\n" + _namelist("PLOT", cube)
+        other(f"pp_{name}", "PP", text, f"pp.x: {note} ({prefix}.{name}.cube)")
+
+    if opts["wf_pp_density"]:
+        plot("rho", 0, "charge density")
+        if spin:
+            plot("spin", 6, "spin density, up minus down")
+    if opts["wf_pp_potential"]:
+        plot("pot", 11, "electrostatic potential V_bare + V_H")
 
     if d3_phonons:
         entries = [("prefix", _q(prefix)), ("outdir", _q(outdir))]
@@ -424,6 +520,32 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
             _namelist("INPUT", [("fildyn", _q(f"{prefix}.dynG")), ("asr", "'crystal'")]),
             f"dynmat.x: modes{' and IR intensities' if insulator else ''} with the acoustic sum rule",
         )
+
+    if opts["wf_pp_orbitals"]:
+        noncollinear = is_noncollinear(settings)
+        overrides = {
+            **quiet,
+            "calculation": "nscf",
+            "extra_cards": base_cards,
+            # Real wavefunctions, so that lsign gives each lobe its sign; not for spinors.
+            "kpoint_mode": "Automatic mesh" if noncollinear else "Gamma point only",
+            "kmesh": [1, 1, 1],
+            "kshift": [0, 0, 0],
+        }
+        if occupations_in_input(settings).startswith("tetrahedra"):
+            overrides.update(_without_typed_occupations(settings), occupations="smearing")
+        pw("gnscf", overrides, "pw.x nscf: the states at Gamma, for the orbitals", needs_nbnd=True)
+        # A spin-polarised run lists the k point twice: up, then down.
+        for kpoint, tag in ((1, "up"), (2, "dn")) if spin and not noncollinear else ((1, ""),):
+            for level in ("homo", "lumo"):
+                entries = [("kpoint(1)", str(kpoint)), ("kband(1)", _band_placeholder(level, tag))]
+                if not noncollinear:
+                    entries.append(("lsign", ".true."))
+                name = f"{level}_{tag}" if tag else level
+                shown = level.upper() + {"up": ", spin up", "dn": ", spin down", "": ""}[tag]
+                sign = "|psi|^2" if noncollinear else "|psi|^2 with the sign of psi"
+                plot(name, 7, f"{shown}, {sign}", tuple(entries))
+                band_targets.append((f"{prefix}.pp_{name}.in", level, tag))
 
     path = None
     if opts["wf_bands"] or opts["wf_phonon_dispersion"]:
@@ -618,11 +740,132 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> List[Workflow
             "epsilon.x: dielectric function of independent particles",
         )
 
-    script = _script(settings, opts, steps, optimize, nbnd_targets)
+    extras = extra_steps.parse(str(opts["wf_extra"]))
+    extra_steps.check_names(extras, [step.input[len(prefix) + 1 : -3] for step in steps])
+    for extra in extras:
+        text = extra_steps.filled(extra, prefix, outdir)
+        files.append(WorkflowFile(f"{prefix}.{extra.name}.in", text + "\n"))
+        command = extra.program if extra.serial else f"$MPI {extra.program}"
+        steps.append(
+            Step(
+                f"{prefix}.{extra.name}.in",
+                f"{prefix}.{extra.name}.out",
+                command,
+                f"{extra.program}: extra step",
+                extra=True,
+            )
+        )
+
+    script = _script(settings, opts, steps, optimize, nbnd_targets, band_targets)
     return [WorkflowFile(script_name(settings), script)] + files
 
 
-def _script(settings, opts, steps: List[Step], optimize: str, nbnd_targets: List[str]) -> str:
+def _band_placeholder(level: str, tag: str) -> str:
+    return f"@{level.upper()}{'_' + tag.upper() if tag else ''}@"
+
+
+# --------------------------------------------------------------------------
+# reaction path
+# --------------------------------------------------------------------------
+
+
+def _moved_positions(cell: Cell, settings: Dict, delta: np.ndarray) -> str:
+    """The ATOMIC_POSITIONS card of the structure with each atom moved by ``delta`` (fractional)."""
+    card = build_atomic_positions(cell, settings).splitlines()
+    lattice = np.asarray(cell.lattice, dtype=float)
+    moves = np.asarray(delta, dtype=float)
+    if not str(settings.get("position_units", POSITION_UNITS[0])).startswith("crystal"):
+        moves = moves @ lattice
+        side = _makov_payne_side(cell, settings)
+        if side:
+            # The writer turns the cube onto x, y, z here.
+            moves = moves @ lattice.T / side
+    rows = [card[0]]
+    for line, move in zip(card[1:], moves):
+        symbol, *values = line.split()
+        moved = [float(value) + float(step) for value, step in zip(values, move)]
+        rows.append("  {:<3} {: >16.10f} {: >16.10f} {: >16.10f}".format(symbol, *moved))
+    return "\n".join(rows)
+
+
+def _build_neb(cell: Cell, settings: Dict, opts: Dict) -> List[WorkflowFile]:
+    """[relax of both ends] and one neb.x run between them."""
+    source = str(opts["wf_neb_end"] or "").strip()
+    if not source:
+        raise ValueError("A reaction path needs its end: choose the end structure on the Workflow tab.")
+    optimize = opts["wf_optimize"]
+    if optimize == "vc-relax":
+        raise ValueError(
+            "neb.x keeps one cell for the whole path, so its ends cannot be optimised with "
+            "vc-relax. Choose relax."
+        )
+    prefix = _prefix(settings)
+    count = max(MIN_IMAGES, int(opts["wf_neb_images"]))
+    delta = path_end.displacement(cell, path_end.read_end_structure(source))
+    path_end.check_path(cell, delta, count)
+    last = _moved_positions(cell, settings, delta)
+
+    files: List[WorkflowFile] = []
+    steps: List[Step] = []
+
+    def add(name: str, program: str, text: str, note: str) -> None:
+        files.append(WorkflowFile(f"{prefix}.{name}.in", text))
+        steps.append(Step(f"{prefix}.{name}.in", f"{prefix}.{name}.out", program, note))
+
+    if optimize != "None":
+        text = build_input(cell, {**settings, "calculation": optimize})
+        add("first", "PW", text, f"pw.x {optimize}: optimise the start of the path")
+        text = _with_positions(text, lambda card: _with_flags(last, card))
+        add("last", "PW", text, f"pw.x {optimize}: optimise the end of the path")
+
+    engine = build_input(cell, {**settings, "calculation": "scf", "tprnfor": True, "tstress": False})
+    engine = _with_positions(
+        engine,
+        lambda card: f"BEGIN_POSITIONS\nFIRST_IMAGE\n{card}\nLAST_IMAGE\n{last}\nEND_POSITIONS",
+    )
+    path = [
+        ("string_method", "'neb'"),
+        ("restart_mode", "'from_scratch'"),
+        ("num_of_images", str(count)),
+        ("nstep_path", str(max(1, int(settings.get("nstep", 100))))),
+        ("opt_scheme", "'broyden'"),
+        ("CI_scheme", "'auto'" if opts["wf_neb_climb"] else "'no-CI'"),
+        ("path_thr", "0.05"),
+    ]
+    text = (
+        f"BEGIN\nBEGIN_PATH_INPUT\n{_namelist('PATH', path)}\nEND_PATH_INPUT\n"
+        f"BEGIN_ENGINE_INPUT\n{engine.rstrip()}\nEND_ENGINE_INPUT\nEND\n"
+    )
+    climb = ", the highest one climbing" if opts["wf_neb_climb"] else ""
+    add("neb", "NEB", text, f"neb.x: the path over {count} images{climb}")
+    return [WorkflowFile(script_name(settings), _script(settings, opts, steps, optimize, [], []))] + files
+
+
+def _with_positions(text: str, change) -> str:
+    """A pw.x input with its ATOMIC_POSITIONS card replaced by ``change(card)``."""
+    blocks = text.rstrip("\n").split("\n\n")
+    where = next(i for i, block in enumerate(blocks) if block.startswith("ATOMIC_POSITIONS"))
+    blocks[where] = change(blocks[where])
+    return "\n\n".join(blocks) + "\n"
+
+
+def _with_flags(card: str, typed: str) -> str:
+    """``card`` with the if_pos flags of a typed card, so that both ends keep the same atoms fixed."""
+    flags = [line.split()[4:7] for line in typed.splitlines()[1:]]
+    rows = card.splitlines()
+    if len(flags) != len(rows) - 1 or not any(len(flag) == 3 for flag in flags):
+        return card
+    return "\n".join(rows[:1] + [" ".join([row, *flag]) for row, flag in zip(rows[1:], flags)])
+
+
+def _script(
+    settings,
+    opts,
+    steps: List[Step],
+    optimize: str,
+    nbnd_targets: List[str],
+    band_targets: List[Tuple[str, str, str]],
+) -> str:
     prefix = _prefix(settings)
     np_default = max(1, int(opts["wf_np"]))
     width = max(len(step.input) for step in steps)
@@ -653,6 +896,8 @@ def _script(settings, opts, steps: List[Step], optimize: str, nbnd_targets: List
     ]
     used = {step.program for step in steps}
     commands = {
+        "PP": 'PP="$MPI pp.x"',
+        "NEB": 'NEB="$MPI neb.x"',
         "D3HESS": 'D3HESS="$MPI d3hess.x"',
         "PH": 'PH="$MPI ph.x"',
         "DYNMAT": 'DYNMAT="dynmat.x"',
@@ -667,6 +912,7 @@ def _script(settings, opts, steps: List[Step], optimize: str, nbnd_targets: List
     lines += [
         "",
         "# run <input> <output> <program...>: run one step; stop unless it ends with JOB DONE.",
+        "DONE=yes",
         "run() {",
         '    local input=$1 output=$2',
         "    shift 2",
@@ -675,13 +921,15 @@ def _script(settings, opts, steps: List[Step], optimize: str, nbnd_targets: List
         '        echo "Stopped: $* failed on $input; see $output" >&2',
         "        exit 1",
         "    fi",
-        '    if ! grep -q "JOB DONE" "$output"; then',
+        '    if [ -n "$DONE" ] && ! grep -q "JOB DONE" "$output"; then',
         '        echo "Stopped: $output does not end with JOB DONE" >&2',
         "        exit 1",
         "    fi",
         "}",
     ]
-    if optimize != "None":
+    if opts["wf_neb"] and optimize != "None":
+        lines += _TAKE_IMAGE
+    elif optimize != "None":
         lines += [
             "",
             "# take_geometry <optimisation output> <pw.x input>: replace the input's",
@@ -718,15 +966,34 @@ def _script(settings, opts, steps: List[Step], optimize: str, nbnd_targets: List
             f"         END {{ occ = {occupied}; extra = int(occ / 2); if (extra < 8) extra = 8; print occ + extra }}' \"$1\"",
             "}",
         ]
+    if band_targets:
+        lines += _count_homo(settings, any(tag for _name, _level, tag in band_targets))
     lines += ["", 'echo "Workflow started on $(hostname), $NP MPI processes"']
     later_pw = [step.input for step in steps if step.pw][1:]
+    ends = {f"{prefix}.first.in": "FIRST_IMAGE", f"{prefix}.last.in": "LAST_IMAGE"} if opts["wf_neb"] else {}
+    spin_down = {name for name, level, tag in band_targets if tag == "dn" and level == "homo"}
     for step in steps:
-        lines.append(f"run {step.input} {step.output} ${step.program}")
+        if step.extra:
+            # Not every program ends with JOB DONE; its exit status has to do.
+            command = f"DONE= run {step.input} {step.output} {step.program}"
+        else:
+            command = f"run {step.input} {step.output} ${step.program}"
+        if step.input in spin_down:
+            # A fully polarised system has no occupied spin-down state.
+            command = f'if [ "$HOMO_DN" -gt 0 ]; then {command}; fi'
+        lines.append(command)
+        if step.input in ends:
+            lines += _needs_final_structure(optimize, step.output)
+            lines.append(f"take_image {step.output} {prefix}.neb.in {ends[step.input]}")
+        if step.program == "NEB":
+            lines += [
+                f'grep -q "neb: convergence achieved" {step.output} || {{',
+                f'    echo "Stopped: the path did not converge; see {step.output}" >&2',
+                "    exit 1",
+                "}",
+            ]
         if optimize != "None" and step.input == f"{prefix}.{optimize}.in":
-            lines.append('grep -q "End final coordinates" ' + step.output + " || {")
-            lines.append(f'    echo "Stopped: the {optimize} did not reach a final structure; see {step.output}" >&2')
-            lines.append("    exit 1")
-            lines.append("}")
+            lines += _needs_final_structure(optimize, step.output)
             for target in later_pw:
                 lines.append(f"take_geometry {step.output} {target}")
         if step.input == f"{prefix}.scf.in" and nbnd_targets:
@@ -736,8 +1003,74 @@ def _script(settings, opts, steps: List[Step], optimize: str, nbnd_targets: List
                 lines.append(
                     f'sed "s/{NBND_PLACEHOLDER}/$NBND/" {target} > {target}.tmp && mv {target}.tmp {target}'
                 )
+        if step.input == f"{prefix}.scf.in" and band_targets:
+            tags = sorted({tag for _name, _level, tag in band_targets}, reverse=True)
+            for tag in tags:
+                variable = f"HOMO_{tag.upper()}" if tag else "HOMO"
+                lines.append(f'{variable}=$(count_homo {step.output} "{tag}")')
+                lines.append(f'echo "{variable} = band ${variable}"')
+            for target, level, tag in band_targets:
+                variable = f"HOMO_{tag.upper()}" if tag else "HOMO"
+                value = f"${variable}" if level == "homo" else f"$(({variable} + 1))"
+                lines.append(
+                    f'sed "s/{_band_placeholder(level, tag)}/{value}/" {target} > {target}.tmp '
+                    f"&& mv {target}.tmp {target}"
+                )
     lines += ['echo "$(date \'+%Y-%m-%d %H:%M:%S\')  Workflow finished"', ""]
     return "\n".join(lines)
+
+
+def _needs_final_structure(optimize: str, output: str) -> List[str]:
+    return [
+        f'grep -q "End final coordinates" {output} || {{',
+        f'    echo "Stopped: the {optimize} did not reach a final structure; see {output}" >&2',
+        "    exit 1",
+        "}",
+    ]
+
+
+_TAKE_IMAGE = [
+    "",
+    "# take_image <relax output> <neb.x input> <FIRST_IMAGE | LAST_IMAGE>: replace the",
+    "# ATOMIC_POSITIONS card of that image with the final one.",
+    "take_image() {",
+    "    awk -v out=\"$1\" -v image=\"$3\" '",
+    "        BEGIN {",
+    "            while ((getline line < out) > 0) {",
+    '                if (line ~ /Begin final coordinates/) { grab = 1; card = ""; continue }',
+    "                if (line ~ /End final coordinates/) { grab = 0; continue }",
+    "                if (!grab) continue",
+    "                if (line ~ /^ATOMIC_POSITIONS/) { on = 1; card = line; continue }",
+    "                if (line ~ /^[ \\t]*$/) { on = 0; continue }",
+    '                if (on) card = card "\\n" line',
+    "            }",
+    "        }",
+    "        $1 ~ /_IMAGE$/ || /^END_POSITIONS/ { here = ($1 == image); skip = 0 }",
+    '        here && /^ATOMIC_POSITIONS/ && card != "" { print card; skip = 1; next }',
+    "        !skip { print }",
+    "    ' \"$2\" > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"",
+    "}",
+]
+
+
+def _count_homo(settings: Dict, spin: bool) -> List[str]:
+    """The script function that numbers the highest occupied band from the scf output."""
+    if is_noncollinear(settings):
+        band = "int(n + 0.5)"
+    elif spin:
+        band = 'int((tag == "dn" ? n - m : n + m) / 2 + 0.5)'
+    else:
+        band = "int((n + 1) / 2)"
+    return [
+        "",
+        "# count_homo <scf output> <up | dn | nothing>: the highest occupied band.",
+        "count_homo() {",
+        "    awk -v tag=\"$2\" '",
+        '        /number of electrons/ && !n { for (i = 1; i <= NF; i++) if ($i == "=") { n = $(i + 1) + 0; break } }',
+        '        /total magnetization/ { for (i = 1; i <= NF; i++) if ($i == "=") { m = $(i + 1) + 0; break } }',
+        f"        END {{ print {band} }}' \"$1\"",
+        "}",
+    ]
 
 
 def preview(files: List[WorkflowFile]) -> str:
