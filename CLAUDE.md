@@ -12,7 +12,9 @@ all text generation in `writer.py`.
 Other modules: `kpath.py` (Setyawan–Curtarolo high-symmetry paths for band
 structures and phonon dispersions), `pseudos.py` (finds the UPF files on disk
 instead of guessing their names), `workflow.py` (an scf run and the steps
-that reuse its `.save` directory, run as one job by one bash script) and
+that reuse its `.save` directory, run as one job by one bash script),
+`path_end.py` (reads the second structure of a neb.x path), `extra_steps.py`
+(steps typed as text, and their templates) and
 `cluster_link.py` (optional hand-off to the Job Manager plugin, found through the
 host's plugin list rather than imported; without it the button is not shown).
 
