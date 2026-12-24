@@ -565,7 +565,7 @@ class QeInputDialog(QDialog):
             "repeats and no primitive cell. An XYZ file gets the vacuum box of the Structure tab."
         )
         browse = QPushButton("Browse...")
-        browse.clicked.connect(lambda: self._browse_neb(self.wf_neb_start_edit, "Start"))
+        browse.clicked.connect(self._browse_neb_start)
         row = QHBoxLayout()
         row.addWidget(self.wf_neb_start_edit, 1)
         row.addWidget(browse)
@@ -577,7 +577,7 @@ class QeInputDialog(QDialog):
             "molecule of the start."
         )
         browse = QPushButton("Browse...")
-        browse.clicked.connect(lambda: self._browse_neb(self.wf_neb_end_edit, "End"))
+        browse.clicked.connect(self._browse_neb_end)
         row = QHBoxLayout()
         row.addWidget(self.wf_neb_end_edit, 1)
         row.addWidget(browse)
@@ -600,6 +600,12 @@ class QeInputDialog(QDialog):
         self.wf_neb_images_spin.valueChanged.connect(self.update_preview)
         self.wf_neb_climb_check.toggled.connect(self.update_preview)
         return box
+
+    def _browse_neb_start(self) -> None:  # pragma: no cover - file dialog
+        self._browse_neb(self.wf_neb_start_edit, "Start")
+
+    def _browse_neb_end(self) -> None:  # pragma: no cover - file dialog
+        self._browse_neb(self.wf_neb_end_edit, "End")
 
     def _browse_neb(self, edit, which: str) -> None:  # pragma: no cover - file dialog
         path, _ = QFileDialog.getOpenFileName(
