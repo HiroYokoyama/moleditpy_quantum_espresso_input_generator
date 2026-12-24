@@ -44,6 +44,9 @@ def scan_folder(folder: str) -> Dict[str, List[str]]:
     return found
 
 
+_UPF2_TYPE = re.compile(r"""\bpseudo_type\s*=\s*["']([^"']*)["']""", re.IGNORECASE)
+_UPF1_TYPE = re.compile(r"\s*(NC|SL|US|USPP|PAW)\s+\S.*pseudopotential", re.IGNORECASE)
+
 # input_dft names by the exchange and correlation terms a UPF header may give instead.
 _FUNCTIONAL_TERMS = (
     ({"PBX", "PBC"}, "PBE"),
@@ -89,6 +92,31 @@ def _functional_of(path: str, _mtime: int, _size: int) -> str:
             if "<PP_MESH" in line:
                 break  # the header is over
     return ""
+
+
+def augmented_files(chosen: Dict[str, str], folder: str) -> List[str]:
+    """The chosen files that are ultrasoft or PAW, by their headers."""
+    return [name for name in chosen.values() if name and _is_augmented(os.path.join(folder, name))]
+
+
+def _is_augmented(path: str) -> bool:
+    try:
+        info = os.stat(path)
+        return _read_augmented(path, info.st_mtime_ns, info.st_size)
+    except OSError:
+        return False
+
+
+@lru_cache(maxsize=1024)
+def _read_augmented(path: str, _mtime: int, _size: int) -> bool:
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            match = _UPF2_TYPE.search(line) or _UPF1_TYPE.match(line)
+            if match:
+                return match.group(1).strip().upper() in ("US", "USPP", "PAW")
+            if "<PP_MESH" in line:
+                break  # the header is over
+    return False
 
 
 def _functional_rank(found: str, wanted: str) -> int:

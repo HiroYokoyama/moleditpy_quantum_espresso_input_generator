@@ -491,6 +491,9 @@ def build_system(cell: Cell, settings: Dict) -> str:
         # the crystal's symmetry; with symmetry on it stops in checkallsym at
         # the second step.
         entries.append(("nosym", True))
+    elif settings.get("full_kpoint_grid"):
+        # Every k point of the mesh, with equal weights.
+        entries += [("nosym", True), ("noinv", True)]
 
     return _namelist("SYSTEM", entries, extra_keywords(settings, "SYSTEM"))
 
