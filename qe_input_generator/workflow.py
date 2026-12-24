@@ -91,6 +91,7 @@ WORKFLOW_DEFAULTS: Dict[str, object] = {
     "wf_pp_orbitals": False,
     "wf_extra": "",
     "wf_neb": False,
+    "wf_neb_start": "",  # a file read by the dialog; "" is the structure of the dialog
     "wf_neb_end": "",
     "wf_neb_images": 7,
     "wf_neb_climb": True,

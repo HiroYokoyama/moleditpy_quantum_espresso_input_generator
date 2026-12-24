@@ -1,7 +1,7 @@
-"""The far end of a reaction path (neb.x), read from a second structure file.
+"""The ends of a reaction path (neb.x), read from structure files.
 
-The end is a CIF, a POSCAR / CONTCAR or an XYZ file with the same atoms as the
-structure of the dialog. What the neb.x input needs is the displacement of each
+The start is the structure of the dialog, or a file of its own (:func:`start_cell`).
+The end is a CIF, a POSCAR / CONTCAR or an XYZ file with the same atoms. What the neb.x input needs is the displacement of each
 atom, taken through its nearest periodic image, so that the straight path neb.x
 starts from is the short one.
 
@@ -13,11 +13,19 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .cell_model import Cell, normalize_element, parse_cif_file, sorted_by_species
+from .cell_model import (
+    Cell,
+    CellAtom,
+    cell_from_molecule,
+    lattice_parameters,
+    normalize_element,
+    parse_cif_file,
+    sorted_by_species,
+)
 
 #: Cells that differ by more than this (A, any vector component) are different cells.
 CELL_TOLERANCE = 0.01
@@ -90,6 +98,36 @@ def _read_xyz(lines: Sequence[str], name: str) -> EndStructure:
     return EndStructure(species, coords)
 
 
+def _read_lines(path: str, which: str) -> List[str]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read().splitlines()
+    except OSError as exc:
+        raise ValueError(f"The {which} structure cannot be read: {exc}") from None
+
+
+def start_cell(path: str, padding: Union[float, Sequence[float]] = 6.0, cubic: bool = False) -> Cell:
+    """The first structure of the path from a file. An XYZ molecule gets a vacuum box."""
+    name = os.path.basename(path)
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix == ".cif":
+        try:
+            return parse_cif_file(path)
+        except OSError as exc:
+            raise ValueError(f"The start structure cannot be read: {exc}") from None
+    lines = _read_lines(path, "start")
+    if suffix == ".xyz":
+        start = _read_xyz(lines, name)
+        return cell_from_molecule(start.species, start.coords, padding=padding, cubic=cubic, name=name)
+    start = _read_poscar(lines, name)
+    lengths, angles = lattice_parameters(start.lattice)
+    atoms = tuple(
+        CellAtom(f"{element}{index + 1}", element, fract, fract @ start.lattice)
+        for index, (element, fract) in enumerate(zip(start.species, start.coords))
+    )
+    return Cell(name, lengths, angles, start.lattice, atoms)
+
+
 def read_end_structure(path: str) -> EndStructure:
     name = os.path.basename(path)
     suffix = os.path.splitext(path)[1].lower()
@@ -101,10 +139,9 @@ def read_end_structure(path: str) -> EndStructure:
                 np.array([np.asarray(atom.fract, dtype=float) for atom in cell.atoms]),
                 np.asarray(cell.lattice, dtype=float),
             )
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            lines = handle.read().splitlines()
     except OSError as exc:
         raise ValueError(f"The end structure cannot be read: {exc}") from None
+    lines = _read_lines(path, "end")
     return _read_xyz(lines, name) if suffix == ".xyz" else _read_poscar(lines, name)
 
 
@@ -124,7 +161,7 @@ def _check_same_cell(here: np.ndarray, there: np.ndarray) -> None:
         for lattice in (there, here)
     ]
     raise ValueError(
-        f"The end structure has another cell (a, b, c = {lengths[0]} A) than this one "
+        f"The end structure has another cell (a, b, c = {lengths[0]} A) than the start "
         f"({lengths[1]} A). neb.x keeps one cell for the whole path: use the same cell for both, "
         "or an XYZ file for a molecule."
     )
@@ -162,8 +199,8 @@ def _order(cell: Cell, end: EndStructure) -> List[int]:
         position = {id(atom): index for index, atom in enumerate(cell.atoms)}
         return [position[id(atom)] for atom in atoms]
     raise ValueError(
-        "The end structure does not have the same atoms in the same order as this one "
-        f"({len(end.species)} atoms there, {len(atoms)} here)."
+        "The end structure does not have the same atoms in the same order as the start "
+        f"({len(end.species)} atoms there, {len(atoms)} in the start)."
     )
 
 
@@ -179,14 +216,14 @@ def displacement(cell: Cell, end: EndStructure) -> np.ndarray:
         delta = _nearest_image(coords - fract, lattice)
     elif cell.source != "molecule":
         raise ValueError(
-            "An XYZ file has no cell, so it can only end the path of a drawn molecule in a "
-            "vacuum box. Choose a CIF or a POSCAR for this structure."
+            "An XYZ file has no cell, so it can only end the path of a molecule in a "
+            "vacuum box, drawn or from an XYZ file. Choose a CIF or a POSCAR for this start."
         )
     else:
         start = fract @ lattice
         delta = (_superposed(coords, start) - start) @ np.linalg.inv(lattice)
     if np.linalg.norm(delta @ lattice, axis=1).max() < MIN_DISPLACEMENT:
-        raise ValueError("The end structure is the same as this one; there is no path between them.")
+        raise ValueError("The end structure is the same as the start; there is no path between them.")
     return delta
 
 

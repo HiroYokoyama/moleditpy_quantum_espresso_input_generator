@@ -319,3 +319,39 @@ def test_a_typed_program_that_prints_no_job_done_passes(tmp_path):
     result = subprocess.run([bash, "run_si.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False)
     assert result.returncode == 0, result.stderr
     assert "Workflow finished" in result.stdout
+
+
+# -- the start from a file --------------------------------------------------------
+
+
+def test_a_molecule_start_from_a_file_gets_the_box_of_the_dialog(tmp_path):
+    start = path_end.start_cell(_xyz(tmp_path / "start.xyz", "NHHH", NH3), padding=4.0)
+    drawn = _ammonia()
+    np.testing.assert_allclose(start.lattice, drawn.lattice, atol=1e-6)
+    _, from_file = _files(_neb(tmp_path), start)
+    _, from_dialog = _files(_neb(tmp_path), drawn)
+    for one, other in zip(_images(from_file["nh3.neb.in"]), _images(from_dialog["nh3.neb.in"])):
+        np.testing.assert_allclose(_positions(one), _positions(other), atol=1e-6)
+    assert path_end.start_cell(str(tmp_path / "start.xyz"), cubic=True).lengths[0] == pytest.approx(13.62812)
+
+
+def test_a_periodic_start_from_a_file(tmp_path):
+    lattice = [[6.0, 0, 0], [-3.0, 5.0, 0], [0, 0, 8.0]]
+    rows = [(0.95, 0, 0), (0.5, 0.5, 0.5)]
+    start = path_end.start_cell(_poscar(tmp_path / "POSCAR", lattice, "H Pt", "1 1", rows))
+    np.testing.assert_allclose(start.lattice, lattice)
+    np.testing.assert_allclose(start.atoms[1].cart, [1.5, 2.5, 4.0])
+    assert start.angles[2] > 90 and start.elements == ("H", "Pt")
+    cif = tmp_path / "start.cif"
+    cif.write_text(cm.write_cif(start), encoding="utf-8")
+    end = path_end.read_end_structure(
+        _poscar(tmp_path / "CONTCAR", lattice, "H Pt", "1 1", [(0.05, 0, 0), (0.5, 0.5, 0.5)])
+    )
+    for cell in (start, path_end.start_cell(str(cif))):
+        np.testing.assert_allclose(path_end.displacement(cell, end), [[0.1, 0, 0], [0, 0, 0]], atol=1e-6)
+
+
+@pytest.mark.parametrize("name", ["gone.cif", "gone.xyz", "POSCAR"])
+def test_a_start_that_is_not_there(tmp_path, name):
+    with pytest.raises(ValueError, match="start structure cannot be read"):
+        path_end.start_cell(str(tmp_path / name))
