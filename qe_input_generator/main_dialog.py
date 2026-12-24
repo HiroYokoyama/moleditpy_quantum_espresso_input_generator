@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from html import escape
 from types import SimpleNamespace
 from typing import Optional
 
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -25,6 +27,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -32,9 +35,22 @@ from PySide6.QtWidgets import (
 )
 
 from . import PLUGIN_NAME, PLUGIN_VERSION
-from . import cluster_link, extra_steps, kpath, writer, pseudos, workflow
-from .cell_model import molecule_charge_and_multiplicity
-from .structure_panel import MOLECULE_CELLS, StructurePanel, accept_drop_as_copy, dropped_cif_path
+from . import cluster_link, extra_steps, kpath, path_end, writer, pseudos, workflow
+from .cell_model import formula, molecule_charge_and_multiplicity
+from .structure_panel import (
+    MOLECULE_CELLS,
+    SOURCE_MANUAL,
+    SOURCE_MOLECULE,
+    StructurePanel,
+    accept_drop_as_copy,
+    dropped_cif_path,
+)
+
+MOLECULE_SOURCES = (SOURCE_MOLECULE, SOURCE_MANUAL)
+NO_STRUCTURE_HINT = (
+    " Draw or open one, choose a CIF file on the Structure tab, or give a reaction path "
+    "its start structure on the Workflow tab."
+)
 
 
 class QeInputDialog(QDialog):
@@ -85,7 +101,11 @@ class QeInputDialog(QDialog):
         self.tabs.addTab(self._build_system_tab(), "System")
         self.tabs.addTab(self._build_kpoints_tab(), "K-points")
         self.tabs.addTab(self._build_advanced_tab(), "Advanced")
-        self.tabs.addTab(self._build_workflow_tab(), "Workflow")
+        scroll = QScrollArea()  # taller than the dialog on a small screen
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(self._build_workflow_tab())
+        self.tabs.addTab(scroll, "Workflow")
         self.tabs.addTab(self._build_extra_steps_tab(), "Extra steps")
 
         self.preview = QPlainTextEdit()
@@ -532,18 +552,32 @@ class QeInputDialog(QDialog):
         box.setCheckable(True)
         box.setChecked(False)
         box.setToolTip(
-            "The minimum-energy path from this structure to a second one and the barrier on it."
+            "The minimum-energy path between two structures and the barrier on it."
         )
         self.wf_neb_box = box
         form = QFormLayout(box)
+        self.wf_neb_start_edit = QLineEdit()
+        self.wf_neb_start_edit.setPlaceholderText(
+            "Empty: the structure of the Structure tab. Or CIF, POSCAR or XYZ"
+        )
+        self.wf_neb_start_edit.setToolTip(
+            "A file here takes the place of the structure of the Structure tab, as it is: no "
+            "repeats and no primitive cell. An XYZ file gets the vacuum box of the Structure tab."
+        )
+        browse = QPushButton("Browse...")
+        browse.clicked.connect(lambda: self._browse_neb(self.wf_neb_start_edit, "Start"))
+        row = QHBoxLayout()
+        row.addWidget(self.wf_neb_start_edit, 1)
+        row.addWidget(browse)
+        form.addRow("Start structure:", row)
         self.wf_neb_end_edit = QLineEdit()
         self.wf_neb_end_edit.setPlaceholderText("CIF, POSCAR or XYZ with the same atoms")
         self.wf_neb_end_edit.setToolTip(
-            "The same atoms in the same order, and the same cell. An XYZ file is laid over a "
-            "drawn molecule."
+            "The same atoms in the same order, and the same cell. An XYZ file is laid over the "
+            "molecule of the start."
         )
         browse = QPushButton("Browse...")
-        browse.clicked.connect(self._browse_neb_end)
+        browse.clicked.connect(lambda: self._browse_neb(self.wf_neb_end_edit, "End"))
         row = QHBoxLayout()
         row.addWidget(self.wf_neb_end_edit, 1)
         row.addWidget(browse)
@@ -561,20 +595,21 @@ class QeInputDialog(QDialog):
         row.addStretch(1)
         form.addRow("Images:", row)
         box.toggled.connect(self.update_preview)
+        self.wf_neb_start_edit.textChanged.connect(self.update_preview)
         self.wf_neb_end_edit.textChanged.connect(self.update_preview)
         self.wf_neb_images_spin.valueChanged.connect(self.update_preview)
         self.wf_neb_climb_check.toggled.connect(self.update_preview)
         return box
 
-    def _browse_neb_end(self) -> None:  # pragma: no cover - file dialog
+    def _browse_neb(self, edit, which: str) -> None:  # pragma: no cover - file dialog
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "End of the reaction path",
-            self.wf_neb_end_edit.text(),
+            f"{which} of the reaction path",
+            edit.text(),
             "Structures (*.cif *.xyz *.vasp *POSCAR* *CONTCAR*);;All files (*)",
         )
         if path:
-            self.wf_neb_end_edit.setText(path)
+            edit.setText(path)
 
     def _build_extra_steps_tab(self) -> QWidget:
         tab = QWidget()
@@ -763,6 +798,7 @@ class QeInputDialog(QDialog):
             for key, check in self._wf_step_checks.items():
                 check.setChecked(bool(wf[key]))
             self.wf_neb_box.setChecked(bool(wf["wf_neb"]))
+            self.wf_neb_start_edit.setText(str(wf["wf_neb_start"] or ""))
             self.wf_neb_end_edit.setText(str(wf["wf_neb_end"] or ""))
             self.wf_neb_images_spin.setValue(int(wf["wf_neb_images"]))
             self.wf_neb_climb_check.setChecked(bool(wf["wf_neb_climb"]))
@@ -838,6 +874,7 @@ class QeInputDialog(QDialog):
                 "wf_optimize": self.wf_optimize_combo.currentText(),
                 **{key: check.isChecked() for key, check in self._wf_step_checks.items()},
                 "wf_neb": self.wf_neb_box.isChecked(),
+                "wf_neb_start": self.wf_neb_start_edit.text().strip(),
                 "wf_neb_end": self.wf_neb_end_edit.text().strip(),
                 "wf_neb_images": self.wf_neb_images_spin.value(),
                 "wf_neb_climb": self.wf_neb_climb_check.isChecked(),
@@ -860,8 +897,17 @@ class QeInputDialog(QDialog):
         if self._updating:
             return
         error = ""
+        start_file = self._neb_start_file()
         try:
-            self._cell = self.structure_panel.build_cell()
+            if start_file:
+                self._cell = path_end.start_cell(
+                    start_file,
+                    padding=self.structure_panel.padding(),
+                    cubic=self.structure_panel.cubic_check.isChecked()
+                    and not self.structure_panel.per_axis_check.isChecked(),
+                )
+            else:
+                self._cell = self.structure_panel.build_cell()
         except (ValueError, OSError) as exc:
             self._cell = None
             error = str(exc)
@@ -882,13 +928,25 @@ class QeInputDialog(QDialog):
         self.magnetization_spin.setEnabled(self.nspin_check.isChecked())
 
         if self._cell is None:
-            self.structure_panel.refresh_summary(error=error)
+            if start_file:
+                self._show_start_file(error)
+            else:
+                if self.structure_panel.source_combo.currentText() in MOLECULE_SOURCES and (
+                    self._get_molecule is None or self._get_molecule() is None
+                ):
+                    error += NO_STRUCTURE_HINT
+                self.structure_panel.refresh_summary(error=error)
+            self._refresh_workflow_tab(settings, workflow.is_workflow(settings), error)
             self._show_text(f"! {error}")
             self._show_warnings([])
             self.save_button.setEnabled(False)
             return
 
-        self.structure_panel.refresh_summary(self._cell)
+        if start_file:
+            # Not a structure of the panel, which would show it in the 3D view.
+            self._show_start_file(f"{len(self._cell.atoms)} atoms, {formula(self._cell)}")
+        else:
+            self.structure_panel.refresh_summary(self._cell)
         is_workflow = workflow.is_workflow(settings)
         self._refresh_workflow_tab(settings, is_workflow)
         check = self._checked_settings(settings)
@@ -909,6 +967,16 @@ class QeInputDialog(QDialog):
         )
         self._show_warnings(messages)
         self.save_button.setEnabled(True)
+
+    def _neb_start_file(self) -> str:
+        """The file the reaction path starts from, or "" for the structure of the panel."""
+        return self.wf_neb_start_edit.text().strip() if self.wf_neb_box.isChecked() else ""
+
+    def _show_start_file(self, text: str) -> None:
+        self.structure_panel.summary_label.setText(
+            "The reaction path starts from the file on the Workflow tab, not from this tab.<br>"
+            + escape(text)
+        )
 
     def _show_text(self, text: str) -> None:
         """Set the preview; the same text again must not scroll it back to the top."""
@@ -954,7 +1022,7 @@ class QeInputDialog(QDialog):
             return workflow.preview(workflow.build_workflow(self._cell, settings))
         return writer.build_input(self._cell, settings)
 
-    def _refresh_workflow_tab(self, settings, is_workflow: bool) -> None:
+    def _refresh_workflow_tab(self, settings, is_workflow: bool, error: str = "") -> None:
         self.calc_combo.setEnabled(not is_workflow)
         self.calc_combo.setToolTip(
             "Set by the Workflow tab while a workflow is chosen." if is_workflow else ""
@@ -969,6 +1037,8 @@ class QeInputDialog(QDialog):
             path = kpath.path_for(self._cell)
             tag = "" if path.standard else " (generic; check it)"
             self.wf_path_label.setText(f"{path.lattice}: {path.text()}{tag}")
+        else:
+            self.wf_path_label.setText("")
         self.wf_path_label.setEnabled(wants_path)
         self.wf_points_spin.setEnabled(wants_path)
         wants_epsilon = self.wf_epsilon_check.isChecked()
@@ -979,6 +1049,9 @@ class QeInputDialog(QDialog):
         self.wf_eps_smear_spin.setEnabled(wants_epsilon)
         for spin in self.wf_qmesh_spins:
             spin.setEnabled(self.wf_phonon_disp_check.isChecked())
+        if error:
+            self.wf_steps_label.setText(error)
+            return
         if not is_workflow:
             self.wf_steps_label.setText("Single run: the input on the Preview tab.")
             return
@@ -996,9 +1069,9 @@ class QeInputDialog(QDialog):
     def _apply_auto_charge(self) -> None:
         if not self.auto_charge_check.isChecked() or self._cell is None:
             return
-        # The molecule open in MoleditPy says nothing about a CIF, so a crystal is written
+        # The molecule open in MoleditPy says nothing about a file, so its structure is written
         # neutral rather than keeping whatever the molecule last put in the box.
-        if self._cell.source not in MOLECULE_CELLS:
+        if self._cell.source not in MOLECULE_CELLS or self._neb_start_file():
             charge, multiplicity = 0, 1
         else:
             drawn = self._drawn_charge_and_multiplicity()
@@ -1031,7 +1104,11 @@ class QeInputDialog(QDialog):
 
     def _drawn_charge_and_multiplicity(self):
         """(charge, multiplicity) of the drawn molecule in the cell, or None."""
-        if self._cell is None or self._cell.source not in MOLECULE_CELLS:
+        if (
+            self._cell is None
+            or self._cell.source not in MOLECULE_CELLS
+            or self._neb_start_file()
+        ):
             return None
         try:
             return self._cell_charge_and_multiplicity()

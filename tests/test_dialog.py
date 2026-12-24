@@ -887,3 +887,50 @@ def test_plot_steps_templates_and_the_reaction_path_box(dialog, tmp_path):
     dialog.apply_settings({**settings, "wf_neb": False, "wf_extra": "", "wf_neb_images": 9})
     assert dialog.wf_neb_images_spin.value() == 9 and dialog.wf_pp_density_check.isEnabled()
     assert dialog.read_settings()["wf_pp_density"] is True
+
+
+def test_the_reaction_path_starts_from_a_file(dialog, tmp_path):
+    def xyz(name, z):
+        path = tmp_path / name
+        path.write_text(f"2\n\nN 0 0 0\nC 0 0 {z}\n", encoding="utf-8")
+        return str(path)
+
+    dialog.charge_spin.setValue(0.0)
+    dialog.auto_charge_check.setChecked(True)
+    dialog.wf_neb_start_edit.setText(xyz("a.xyz", 1.1))
+    assert dialog._cell.elements == ("O", "H", "H")  # not without the reaction path
+    dialog.wf_neb_end_edit.setText(xyz("b.xyz", 1.6))
+    dialog.wf_neb_box.setChecked(True)
+    assert dialog._cell.elements == ("N", "C")
+    text = dialog.preview.toPlainText()
+    assert "nat" in text and "FIRST_IMAGE" in text and "N.UPF" in text and "O.UPF" not in text
+    assert "starts from the file" in dialog.structure_panel.summary_label.text()
+    assert dialog.save_button.isEnabled() and dialog.charge_spin.value() == 0.0
+
+    settings = dialog.read_settings()
+    assert settings["wf_neb_start"].endswith("a.xyz")
+    dialog.wf_neb_start_edit.setText(str(tmp_path / "gone.xyz"))
+    assert "cannot be read" in dialog.wf_steps_label.text() and not dialog.save_button.isEnabled()
+    dialog.wf_neb_start_edit.setText("")
+    assert dialog._cell.elements == ("O", "H", "H")
+    dialog.apply_settings(settings)
+    assert dialog._cell.elements == ("N", "C")
+    dialog.wf_neb_box.setChecked(False)
+    assert dialog._cell.elements == ("O", "H", "H")
+    assert "starts from the file" not in dialog.structure_panel.summary_label.text()
+
+
+def test_a_dialog_opened_without_a_structure_says_how_to_go_on(qapp, tmp_path):
+    dlg = QeInputDialog(persistent_settings=writer.default_settings(), get_molecule=lambda: None)
+    assert "choose a CIF file" in dlg.preview.toPlainText()
+    assert "choose a CIF file" in dlg.wf_steps_label.text()
+    for name, z in (("a.xyz", 1.1), ("b.xyz", 1.6)):
+        (tmp_path / name).write_text(f"2\n\nN 0 0 0\nC 0 0 {z}\n", encoding="utf-8")
+    dlg.wf_neb_box.setChecked(True)
+    assert not dlg.wf_pp_density_check.isEnabled()
+    dlg.wf_neb_start_edit.setText(str(tmp_path / "a.xyz"))
+    dlg.wf_neb_end_edit.setText(str(tmp_path / "b.xyz"))
+    assert "FIRST_IMAGE" in dlg.preview.toPlainText() and dlg.save_button.isEnabled()
+    dlg.wf_neb_box.setChecked(False)
+    assert not dlg.save_button.isEnabled() and dlg.wf_pp_density_check.isEnabled()
+    dlg.deleteLater()
