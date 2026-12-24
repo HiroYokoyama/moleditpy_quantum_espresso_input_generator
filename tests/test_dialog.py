@@ -864,3 +864,26 @@ def test_the_dielectric_function_step(dialog):
     assert settings["wf_epsilon"] is True and settings["wf_eps_wmax"] == 12.0
     dialog.apply_settings({**settings, "wf_epsilon": False, "wf_eps_smear": 0.3})
     assert not dialog.wf_epsilon_check.isChecked() and dialog.wf_eps_smear_spin.value() == 0.3
+
+
+def test_plot_steps_templates_and_the_reaction_path_box(dialog, tmp_path):
+    dialog.wf_pp_density_check.setChecked(True)
+    assert "pp_rho.in" in dialog.preview.toPlainText()
+
+    dialog.wf_template_combo.setCurrentIndex(0)
+    dialog.insert_template()
+    dialog.wf_template_combo.setCurrentIndex(1)
+    dialog.insert_template()
+    text = dialog.wf_extra_edit.toPlainText()
+    assert text.count("@ pp.x") == 2 and "{prefix}" in text
+    assert "elf.in" in dialog.preview.toPlainText() and "elf" in dialog.wf_steps_label.text()
+
+    dialog.wf_neb_box.setChecked(True)
+    assert not dialog.wf_pp_density_check.isEnabled() and not dialog.wf_extra_edit.isEnabled()
+    assert "needs its end" in dialog.preview.toPlainText()
+    assert not dialog.save_button.isEnabled()
+
+    settings = dialog.read_settings()
+    dialog.apply_settings({**settings, "wf_neb": False, "wf_extra": "", "wf_neb_images": 9})
+    assert dialog.wf_neb_images_spin.value() == 9 and dialog.wf_pp_density_check.isEnabled()
+    assert dialog.read_settings()["wf_pp_density"] is True

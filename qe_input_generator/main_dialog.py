@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import PLUGIN_NAME, PLUGIN_VERSION
-from . import cluster_link, kpath, writer, pseudos, workflow
+from . import cluster_link, extra_steps, kpath, writer, pseudos, workflow
 from .cell_model import molecule_charge_and_multiplicity
 from .structure_panel import MOLECULE_CELLS, StructurePanel, accept_drop_as_copy, dropped_cif_path
 
@@ -86,6 +86,7 @@ class QeInputDialog(QDialog):
         self.tabs.addTab(self._build_kpoints_tab(), "K-points")
         self.tabs.addTab(self._build_advanced_tab(), "Advanced")
         self.tabs.addTab(self._build_workflow_tab(), "Workflow")
+        self.tabs.addTab(self._build_extra_steps_tab(), "Extra steps")
 
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
@@ -412,21 +413,41 @@ class QeInputDialog(QDialog):
         self.wf_dos_check = QCheckBox("DOS (pw.x nscf, dos.x)")
         self.wf_pdos_check = QCheckBox("Projected DOS (pw.x nscf, projwfc.x)")
         self.wf_epsilon_check = QCheckBox("Dielectric function (pw.x nscf, epsilon.x)")
+        self.wf_pp_density_check = QCheckBox("Charge density (pp.x), with the spin density")
+        self.wf_pp_density_check.setToolTip(
+            "Cube files prefix.rho.cube and, for a spin-polarised run, prefix.spin.cube."
+        )
+        self.wf_pp_potential_check = QCheckBox("Electrostatic potential (pp.x): work function")
+        self.wf_pp_potential_check.setToolTip(
+            "V_bare + V_H as prefix.pot.cube. For a slab, its value in the vacuum minus the "
+            "Fermi energy is the work function."
+        )
+        self.wf_pp_orbitals_check = QCheckBox("HOMO and LUMO at \u0393 (pw.x nscf, pp.x)")
+        self.wf_pp_orbitals_check.setToolTip(
+            "Cube files of |\u03c8|\u00b2 with the sign of \u03c8, one set per spin."
+        )
         self.wf_epsilon_check.setToolTip(
             "Real and imaginary \u03b5 against the photon energy, from independent-particle "
             "transitions. The nscf run keeps every k point of the mesh (nosym, noinv), so it "
             "costs more than the one for the DOS."
         )
-        for check in (
-            self.wf_phonon_gamma_check,
-            self.wf_phonon_disp_check,
-            self.wf_bands_check,
-            self.wf_dos_check,
-            self.wf_pdos_check,
-            self.wf_epsilon_check,
-        ):
-            form.addRow("", check)
+        self._wf_step_checks = {
+            "wf_phonon_gamma": self.wf_phonon_gamma_check,
+            "wf_phonon_dispersion": self.wf_phonon_disp_check,
+            "wf_bands": self.wf_bands_check,
+            "wf_dos": self.wf_dos_check,
+            "wf_pdos": self.wf_pdos_check,
+            "wf_epsilon": self.wf_epsilon_check,
+            "wf_pp_density": self.wf_pp_density_check,
+            "wf_pp_potential": self.wf_pp_potential_check,
+            "wf_pp_orbitals": self.wf_pp_orbitals_check,
+        }
+        grid = QGridLayout()
+        for index, check in enumerate(self._wf_step_checks.values()):
+            grid.addWidget(check, index % 5, index // 5)
+        form.addRow(grid)
         outer.addWidget(steps)
+        outer.addWidget(self._build_neb_box())
 
         opts = QGroupBox("Options")
         opt_form = QFormLayout(opts)
@@ -494,15 +515,7 @@ class QeInputDialog(QDialog):
         outer.addStretch(1)
 
         self.wf_optimize_combo.currentTextChanged.connect(self.update_preview)
-        for check in (
-            self.wf_phonon_gamma_check,
-            self.wf_phonon_disp_check,
-            self.wf_bands_check,
-            self.wf_dos_check,
-            self.wf_pdos_check,
-            self.wf_epsilon_check,
-            self.wf_send_upf_check,
-        ):
+        for check in [*self._wf_step_checks.values(), self.wf_send_upf_check]:
             check.toggled.connect(self.update_preview)
         for spin in [
             self.wf_points_spin,
@@ -513,6 +526,88 @@ class QeInputDialog(QDialog):
         ] + self.wf_qmesh_spins:
             spin.valueChanged.connect(self.update_preview)
         return tab
+
+    def _build_neb_box(self) -> QGroupBox:
+        box = QGroupBox("Reaction path (neb.x), instead of the steps above")
+        box.setCheckable(True)
+        box.setChecked(False)
+        box.setToolTip(
+            "The minimum-energy path from this structure to a second one and the barrier on it."
+        )
+        self.wf_neb_box = box
+        form = QFormLayout(box)
+        self.wf_neb_end_edit = QLineEdit()
+        self.wf_neb_end_edit.setPlaceholderText("CIF, POSCAR or XYZ with the same atoms")
+        self.wf_neb_end_edit.setToolTip(
+            "The same atoms in the same order, and the same cell. An XYZ file is laid over a "
+            "drawn molecule."
+        )
+        browse = QPushButton("Browse...")
+        browse.clicked.connect(self._browse_neb_end)
+        row = QHBoxLayout()
+        row.addWidget(self.wf_neb_end_edit, 1)
+        row.addWidget(browse)
+        form.addRow("End structure:", row)
+        self.wf_neb_images_spin = QSpinBox()
+        self.wf_neb_images_spin.setRange(workflow.MIN_IMAGES, 101)
+        self.wf_neb_images_spin.setToolTip("Images on the path, both ends included.")
+        self.wf_neb_climb_check = QCheckBox("Climbing image")
+        self.wf_neb_climb_check.setToolTip(
+            "The highest image climbs to the saddle point (CI_scheme = 'auto')."
+        )
+        row = QHBoxLayout()
+        row.addWidget(self.wf_neb_images_spin)
+        row.addWidget(self.wf_neb_climb_check)
+        row.addStretch(1)
+        form.addRow("Images:", row)
+        box.toggled.connect(self.update_preview)
+        self.wf_neb_end_edit.textChanged.connect(self.update_preview)
+        self.wf_neb_images_spin.valueChanged.connect(self.update_preview)
+        self.wf_neb_climb_check.toggled.connect(self.update_preview)
+        return box
+
+    def _browse_neb_end(self) -> None:  # pragma: no cover - file dialog
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "End of the reaction path",
+            self.wf_neb_end_edit.text(),
+            "Structures (*.cif *.xyz *.vasp *POSCAR* *CONTCAR*);;All files (*)",
+        )
+        if path:
+            self.wf_neb_end_edit.setText(path)
+
+    def _build_extra_steps_tab(self) -> QWidget:
+        tab = QWidget()
+        outer = QVBoxLayout(tab)
+        note = QLabel(
+            "Any other Quantum ESPRESSO program, run after the steps of the Workflow tab. "
+            "A line '@ program.x name' starts a step; the lines below it are its input file. "
+            "Add 'serial' to run it without mpirun. {prefix} and {outdir} are filled in."
+        )
+        note.setWordWrap(True)
+        outer.addWidget(note)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Template:"))
+        self.wf_template_combo = QComboBox()
+        self.wf_template_combo.addItems(list(extra_steps.TEMPLATES))
+        row.addWidget(self.wf_template_combo, 1)
+        insert = QPushButton("Insert")
+        insert.setAutoDefault(False)
+        insert.setToolTip("Add the template below the steps already there, ready to edit.")
+        insert.clicked.connect(self.insert_template)
+        row.addWidget(insert)
+        outer.addLayout(row)
+        self.wf_extra_edit = QPlainTextEdit()
+        self.wf_extra_edit.setFont(QFont("Courier New", 10))
+        self.wf_extra_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.wf_extra_edit.textChanged.connect(self.update_preview)
+        outer.addWidget(self.wf_extra_edit, 1)
+        return tab
+
+    def insert_template(self) -> None:
+        text = self.wf_extra_edit.toPlainText().rstrip()
+        template = extra_steps.TEMPLATES[self.wf_template_combo.currentText()]
+        self.wf_extra_edit.setPlainText(f"{text}\n\n{template}" if text else template)
 
     def _build_kpoints_tab(self) -> QWidget:
         tab = QWidget()
@@ -665,14 +760,15 @@ class QeInputDialog(QDialog):
             )
             wf = workflow.options(settings)
             self.wf_optimize_combo.setCurrentText(str(wf["wf_optimize"]))
-            self.wf_bands_check.setChecked(bool(wf["wf_bands"]))
-            self.wf_dos_check.setChecked(bool(wf["wf_dos"]))
-            self.wf_pdos_check.setChecked(bool(wf["wf_pdos"]))
-            self.wf_epsilon_check.setChecked(bool(wf["wf_epsilon"]))
+            for key, check in self._wf_step_checks.items():
+                check.setChecked(bool(wf[key]))
+            self.wf_neb_box.setChecked(bool(wf["wf_neb"]))
+            self.wf_neb_end_edit.setText(str(wf["wf_neb_end"] or ""))
+            self.wf_neb_images_spin.setValue(int(wf["wf_neb_images"]))
+            self.wf_neb_climb_check.setChecked(bool(wf["wf_neb_climb"]))
+            self.wf_extra_edit.setPlainText(str(wf["wf_extra"] or ""))
             self.wf_eps_wmax_spin.setValue(float(wf["wf_eps_wmax"]))
             self.wf_eps_smear_spin.setValue(float(wf["wf_eps_smear"]))
-            self.wf_phonon_gamma_check.setChecked(bool(wf["wf_phonon_gamma"]))
-            self.wf_phonon_disp_check.setChecked(bool(wf["wf_phonon_dispersion"]))
             self.wf_points_spin.setValue(int(wf["wf_path_points"]))
             self.wf_factor_spin.setValue(int(wf["wf_nscf_factor"]))
             for spin, value in zip(self.wf_qmesh_spins, list(wf["wf_qmesh"]) + [4, 4, 4]):
@@ -740,14 +836,14 @@ class QeInputDialog(QDialog):
         settings.update(
             {
                 "wf_optimize": self.wf_optimize_combo.currentText(),
-                "wf_bands": self.wf_bands_check.isChecked(),
-                "wf_dos": self.wf_dos_check.isChecked(),
-                "wf_pdos": self.wf_pdos_check.isChecked(),
-                "wf_epsilon": self.wf_epsilon_check.isChecked(),
+                **{key: check.isChecked() for key, check in self._wf_step_checks.items()},
+                "wf_neb": self.wf_neb_box.isChecked(),
+                "wf_neb_end": self.wf_neb_end_edit.text().strip(),
+                "wf_neb_images": self.wf_neb_images_spin.value(),
+                "wf_neb_climb": self.wf_neb_climb_check.isChecked(),
+                "wf_extra": self.wf_extra_edit.toPlainText(),
                 "wf_eps_wmax": self.wf_eps_wmax_spin.value(),
                 "wf_eps_smear": self.wf_eps_smear_spin.value(),
-                "wf_phonon_gamma": self.wf_phonon_gamma_check.isChecked(),
-                "wf_phonon_dispersion": self.wf_phonon_disp_check.isChecked(),
                 "wf_path_points": self.wf_points_spin.value(),
                 "wf_nscf_factor": self.wf_factor_spin.value(),
                 "wf_qmesh": [spin.value() for spin in self.wf_qmesh_spins],
@@ -864,6 +960,10 @@ class QeInputDialog(QDialog):
             "Set by the Workflow tab while a workflow is chosen." if is_workflow else ""
         )
         self.save_button.setText("Save Workflow..." if is_workflow else "Save Input...")
+        neb = self.wf_neb_box.isChecked()
+        for check in self._wf_step_checks.values():
+            check.setEnabled(not neb)
+        self.wf_extra_edit.setEnabled(not neb)
         wants_path = self.wf_bands_check.isChecked() or self.wf_phonon_disp_check.isChecked()
         if self._cell is not None:
             path = kpath.path_for(self._cell)
